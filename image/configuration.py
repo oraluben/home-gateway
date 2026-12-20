@@ -25,6 +25,16 @@ def render_mihomo(config, subscription=None):
             raise ValueError('The subscription renamed a required proxy group')
         mihomo = {key: copy.deepcopy(subscription[key]) for key in SUBSCRIPTION_SECTIONS if key in subscription}
     mihomo.update(copy.deepcopy(config['mihomo']))
+    # Local exceptions precede the subscription without replacing its rules.
+    prepend = config.get('clash', {}).get('prepend_rules', [])
+    if not isinstance(prepend, list) or any(not isinstance(rule, str) or not rule.strip() for rule in prepend):
+        raise ValueError('clash.prepend_rules must be a list of nonempty rule strings')
+    if prepend:
+        prepend = list(dict.fromkeys(prepend))
+        rules = mihomo.get('rules', [])
+        if not isinstance(rules, list):
+            raise ValueError('Mihomo rules must be a list')
+        mihomo['rules'] = prepend + [rule for rule in rules if rule not in prepend]
     mihomo['tun'] = {'enable': False}
     mihomo['dns'] = {'enable': False}
     mihomo['ipv6'] = False

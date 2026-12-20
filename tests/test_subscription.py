@@ -107,6 +107,29 @@ class SubscriptionTests(unittest.TestCase):
         self.refresh()
         self.assertEqual(self.selected, {'AI': 'US-3', 'Main': 'HK-3'})
 
+    def test_local_rules_survive_subscription_updates_without_replacing_upstream(self):
+        rule = 'DOMAIN,app.example.invalid,AI'
+        self.config['clash'] = {'prepend_rules': [rule, rule]}
+        original = copy.deepcopy(self.subscription)
+        self.refresh()
+        generated = yaml.safe_load(self.runtime.read_bytes())
+        self.assertEqual(generated['rules'], [rule, 'MATCH,Main'])
+        self.assertEqual(self.subscription, original)
+        self.assertEqual(yaml.safe_load(self.cache.read_bytes())['rules'], ['MATCH,Main'])
+        self.subscription['rules'] = [rule, 'DOMAIN,new.example.invalid,Main', 'MATCH,Main']
+        self.refresh()
+        self.assertEqual(yaml.safe_load(self.runtime.read_bytes())['rules'], self.subscription['rules'])
+
+    def test_bad_local_rule_list_keeps_working_configuration(self):
+        for value in ('DOMAIN,app.example.invalid,AI', [None], ['']):
+            with self.subTest(value=value):
+                self.config['clash'] = {'prepend_rules': value}
+                with self.assertRaisesRegex(ValueError, 'prepend_rules'):
+                    self.refresh()
+                self.assertEqual(self.cache.read_bytes(), b'previous-cache')
+                self.assertEqual(self.runtime.read_bytes(), b'previous-runtime')
+                self.assertEqual(self.reloads, 0)
+
     def test_renamed_required_group_is_rejected(self):
         self.subscription['proxy-groups'][0]['name'] = 'Renamed'
         with self.assertRaises(ValueError):

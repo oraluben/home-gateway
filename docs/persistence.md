@@ -16,6 +16,10 @@ pass 支持多行 JSON。初始化用 `pass insert --multiline home-gateway/depl
 
 密码库更新不会主动改动运行中的 VM；重新部署后生效。订阅则由 VM 每日直接刷新，不需要操作机在线。
 
+### 本地优先规则
+
+需要补充上游订阅尚未覆盖的精确分流时，可在私有部署条目的 `runtime.clash.prepend_rules` 保存 Clash 规则字符串，例如 `["DOMAIN,app.example.invalid,AI"]`。目标分组名使用实际订阅中的名字。它们在生成配置时置于订阅规则之前，相同规则不会重复；原始订阅缓存保持原样，节点、分组和其余规则仍自动同步。不要用 `runtime.mihomo.rules` 覆盖整份订阅规则。修改私有条目后重新部署，之后的重启和订阅更新都会继续应用；若目标分组被上游删除，Mihomo 校验会拒绝更新并保留上次有效配置。
+
 ### SSH 公钥
 
 `connection.AuthorizedKeysFile` 可指定管理端公钥文件，例如 `~/.ssh/authorized_keys`，也可以指向 yadm 管理的文件。`~` 按运行部署工具的管理端展开；Windows 的部署工具在 WSL 中读取文件。配置只保存路径，每次部署读取最新内容，首次 Hyper-V cloud-init 使用同一份列表。不配置此字段时，普通部署不会修改目标 SSH 授权。
