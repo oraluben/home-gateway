@@ -52,7 +52,7 @@ Wi-Fi 路由器的 WAN 网关和 DNS 指向 Ubuntu 网关。使用 Hyper-V 时�
 
 1. 按网关目标选择 [Hyper-V 配置示例](examples/deployment.example.json) 或 [Linux 配置示例](examples/deployment.linux.example.json)，用 `pass insert --multiline home-gateway/deployment` 保存 JSON。将 [VPN profile 示例](examples/vpn-profiles.example.json) 保存为 `vpn/profiles`。网卡名称填写目标的实际接口。
 2. 在 pass 中保存示例引用的凭据。SSH 默认使用管理端的 `~/.ssh/home-gateway_ed25519` 与 `~/.ssh/home-gateway_known_hosts`；通过可信渠道核验网关的 SSH 主机密钥。Windows 默认使用系统默认 WSL，WSL 可复用 Windows 的 SSH 文件；通常无需填写管理端平台配置。
-3. 如果要由 yadm 等外部来源管理分流策略，按 [策略文件](docs/policy.md) 准备 `runtime.policy` 角色映射，并把导出的策略目录路径写入部署条目的 `policy_bundle`。不启用策略时使用订阅自带规则。
+3. 如果要由 yadm 等外部来源管理分流策略，按 [策略文件](docs/policy.md) 准备 `runtime.policy` 角色映射，并把 yadm 针对网关主机渲染出的策略目录路径写入部署条目的 `policy_bundle`。不启用策略时使用订阅自带规则。
 4. 下载并验证版本固定的公开组件：
 
    ```sh

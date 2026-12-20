@@ -6,7 +6,7 @@
 - home-gateway 提供节点订阅、代理分组、TPROXY/NAT、DNS、VPN 和服务监督；
 - 策略源不在网关上运行，也不需要网关读取它的仓库、密码库或模板。
 
-当策略源是 yadm net-policy 时，网关应导出共享规则模块和适合家庭环境的默认策略（例如国内直连、其余使用 `general-egress`）。不要直接复制公司网络 profile 中依赖 hg 内部代理的 `public-deepseek` 特例和全量走代理的默认规则；节点与出口分组仍由 home-gateway 实现。yadm 侧继续保留 Mac 和其他 Linux 的完整 profile，网关只是新增的策略消费方。
+当策略源是 yadm net-policy 时，网关的规则应来自 yadm 为**网关这台主机**渲染出的策略。yadm 继续按 host/class 选择具体规则；网关主机应有一个明确的 yadm profile/class，Mac 和其他 Linux 的 profile 保持不变。默认分流由网关主机的 yadm profile 决定，home-gateway 不硬编码它，只消费最终规则并实现节点、出口分组和运行时。导出时必须使用网关主机的渲染结果；如果在其他主机执行导出，需要显式指定目标 host/class，否则会误用当前操作机的规则。
 
 ## 策略文件
 
