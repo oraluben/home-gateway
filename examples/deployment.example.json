@@ -19,7 +19,7 @@
     "subscription_url": "home-gateway/subscription-url",
     "controller": "home-gateway/controller"
   },
-  "policy_bundle": "~/.local/state/home-gateway/policy",
+  "policy_file": "~/.local/state/home-gateway/gateway-policy.yaml",
   "runtime": {
     "network": {
       "tailscale_exit": false,
@@ -65,8 +65,6 @@
       }
     },
     "policy": {
-      "enabled": true,
-      "file": "policy/gateway-policy.yaml",
       "roles": {
         "internal-egress": "DIRECT",
         "ai-egress": "AI",

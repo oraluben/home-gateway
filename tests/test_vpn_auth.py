@@ -20,6 +20,7 @@ class VpnAuthTests(unittest.TestCase):
     def configuration(self):
         return {'runtime': {'vpn': {}, 'subscription': {}, 'mihomo': {}, 'network': {}},
                 'vpn_profiles_pass': 'vpn/profiles', 'vpn_profile': 'vpn1',
+                'policy_file': str(ROOT / 'tests/fixtures/policy.yaml'),
                 'secrets': {'subscription_url': 'sub', 'controller': 'panel'}}
 
     def test_password_and_totp_are_rendered_as_separate_files_without_secrets_in_runtime(self):

@@ -21,8 +21,6 @@ class GatewayPolicyTests(unittest.TestCase):
             'subscription': {'enabled': True, 'required_groups': ['AI', 'Main']},
             'mihomo': {'external-controller': '192.168.1.201:9090', 'secret': 'test-key', 'mode': 'rule'},
             'policy': {
-                'enabled': True,
-                'file': 'policy.yaml',
                 'roles': {'internal-egress': 'DIRECT', 'ai-egress': 'AI', 'general-egress': 'Main'},
             },
         }
@@ -39,8 +37,6 @@ class GatewayPolicyTests(unittest.TestCase):
                 'path': '/subscription/rules/subscription-only.list'}},
         }
         self.policy = {
-            'schema': 1,
-            'roles': ['internal-egress', 'ai-egress', 'general-egress'],
             'rules': [
                 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
                 'RULE-SET,direct-exceptions,DIRECT',
@@ -50,14 +46,13 @@ class GatewayPolicyTests(unittest.TestCase):
                 'MATCH,general-egress',
             ],
             'rule-providers': {
-                'direct-exceptions': {'type': 'file', 'behavior': 'classical', 'format': 'text',
-                                      'path': '/config/policy/rules/direct-exceptions.list'},
-                'internal': {'type': 'file', 'behavior': 'classical', 'format': 'text',
-                             'path': '/config/policy/rules/internal.list'},
-                'ai': {'type': 'file', 'behavior': 'classical', 'format': 'text',
-                       'path': '/config/policy/rules/ai.list'},
+                'direct-exceptions': {'type': 'inline', 'behavior': 'classical',
+                                      'payload': ['DOMAIN-SUFFIX,example.com']},
+                'internal': {'type': 'inline', 'behavior': 'classical',
+                             'payload': ['DOMAIN-SUFFIX,internal.example']},
+                'ai': {'type': 'inline', 'behavior': 'classical',
+                       'payload': ['DOMAIN-SUFFIX,ai.example']},
             },
-            'metadata': {'profile': 'gateway'},
         }
 
     def render(self):
@@ -94,18 +89,10 @@ class GatewayPolicyTests(unittest.TestCase):
         result = configuration.render_mihomo(self.config, subscription, policy=self.policy)
         self.assertEqual(result['rules'], self.policy['rules'])
 
-    def test_legacy_mode_keeps_subscription_rules_and_groups(self):
-        config = copy.deepcopy(self.config)
-        del config['policy']
-        result = configuration.render_mihomo(config, self.subscription)
-        self.assertEqual(result['rules'], ['MATCH,Main'])
-        self.assertEqual(result['rule-providers'], self.subscription['rule-providers'])
-        self.assertNotIn('internal-egress', {group['name'] for group in result['proxy-groups']})
-
-    def test_every_declared_role_must_map_to_a_gateway_entry(self):
+    def test_rule_targets_must_be_declared_in_the_role_mapping(self):
         config = copy.deepcopy(self.config)
         del config['policy']['roles']['ai-egress']
-        with self.assertRaisesRegex(ValueError, 'not mapped'):
+        with self.assertRaisesRegex(ValueError, 'undeclared role'):
             configuration.render_mihomo(config, self.subscription, policy=self.policy)
 
     def test_unknown_or_conflicting_role_targets_are_rejected(self):
@@ -125,44 +112,46 @@ class GatewayPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'policy-owned fields'):
             configuration.render_mihomo(config, self.subscription, policy=self.policy)
 
-    def test_policy_file_is_loaded_from_the_config_directory(self):
-        (self.directory / 'rules').mkdir()
+    def test_fixed_policy_file_is_loaded_from_the_config_directory(self):
         (self.directory / 'policy.yaml').write_text(yaml.safe_dump({
-            'schema': 1,
-            'roles': self.policy['roles'],
             'rules': ['RULE-SET,internal,internal-egress', 'MATCH,general-egress'],
-            'rule-providers': {'internal': {
-                'type': 'file', 'behavior': 'classical', 'format': 'text',
-                'path': 'rules/internal.list'}},
+            'rule-providers': {'internal': {'type': 'inline', 'behavior': 'classical',
+                                             'payload': ['DOMAIN-SUFFIX,internal.example']}},
         }))
         with patch.object(configuration, 'CONFIG', self.directory / 'gateway.yaml'):
             result = configuration.render_mihomo(self.config, self.subscription)
-        provider = result['rule-providers']['internal']
-        self.assertEqual(provider['path'], str((self.directory / 'rules/internal.list').resolve()))
         self.assertEqual(result['rules'], ['RULE-SET,internal,internal-egress', 'MATCH,general-egress'])
+        self.assertEqual(result['rule-providers']['internal']['payload'], ['DOMAIN-SUFFIX,internal.example'])
 
     def test_missing_policy_file_is_an_error(self):
         with patch.object(configuration, 'CONFIG', self.directory / 'gateway.yaml'):
             with self.assertRaisesRegex(ValueError, 'missing'):
                 configuration.render_mihomo(self.config, self.subscription)
 
+    def test_policy_requires_a_role_mapping(self):
+        config = copy.deepcopy(self.config)
+        del config['policy']
+        with self.assertRaisesRegex(ValueError, 'Gateway policy settings'):
+            configuration.render_mihomo(config, self.subscription, policy=self.policy)
+        config = copy.deepcopy(self.config)
+        config['policy'] = {}
+        with self.assertRaisesRegex(ValueError, 'must map'):
+            configuration.render_mihomo(config, self.subscription, policy=self.policy)
+
     def test_invalid_policy_shape_is_rejected(self):
         cases = [
-            ({**self.policy, 'schema': 2}, 'schema'),
-            ({**self.policy, 'rules': ['GEOSITE,cn,DIRECT']}, 'MATCH'),
-            ({**self.policy, 'rules': ['MATCH,general-egress', 'GEOSITE,cn,DIRECT',
-                                       'MATCH,general-egress']}, 'final'),
-            ({**self.policy, 'rules': ['GEOSITE,cn,unknown', 'MATCH,general-egress']}, 'undeclared role'),
-            ({**self.policy, 'rules': ['RULE-SET,missing,DIRECT', 'MATCH,general-egress']}, 'unknown rule provider'),
-            ({**self.policy, 'rule-providers': {
-                **self.policy['rule-providers'],
-                'internal': {'type': 'file', 'path': 'relative.list'}}}, 'Relative'),
-            ({**self.policy, 'roles': ['internal-egress', 'internal-egress']}, 'unique'),
-            ({**self.policy, 'proxies': []}, 'Unsupported'),
+            ({'rules': ['GEOSITE,cn,DIRECT']}, 'MATCH'),
+            ({'rules': ['MATCH,general-egress', 'GEOSITE,cn,DIRECT',
+                        'MATCH,general-egress']}, 'final'),
+            ({'rules': ['GEOSITE,cn,unknown', 'MATCH,general-egress']}, 'undeclared role'),
+            ({'rules': ['RULE-SET,missing,DIRECT', 'MATCH,general-egress']}, 'unknown rule provider'),
+            ({'rules': ['MATCH,DIRECT'], 'rule-providers': {'internal': {'type': 'file', 'path': 'x'}}}, 'inline'),
+            ({'rules': ['MATCH,DIRECT'], 'rule-providers': {'internal': {'type': 'inline'}}}, 'payload'),
+            ({'rules': ['MATCH,DIRECT'], 'schema': 1}, 'Unsupported'),
         ]
         for policy, message in cases:
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                configuration.validate_policy(policy)
+                configuration.validate_policy(policy, self.config['policy']['roles'])
 
 
 if __name__ == '__main__':

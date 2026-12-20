@@ -124,23 +124,11 @@ def main():
             (stage / 'image' / name).chmod(0o755)
         config = bundle['runtime']
         write(stage / 'config/gateway.yaml', yaml.safe_dump(config, allow_unicode=True, sort_keys=False).encode())
+        policy = bundle.get('policy')
+        if not isinstance(policy, str) or not policy.strip():
+            raise ValueError('Gateway policy is required')
+        write(stage / 'config/policy.yaml', policy.encode())
         write_vpn_secrets(stage, bundle)
-        policy = config.get('policy')
-        policy_enabled = isinstance(policy, dict) and policy.get('enabled', False)
-        if bundle.get('policy_bundle') is not None:
-            if not policy_enabled:
-                raise ValueError('Policy bundle provided but policy is disabled')
-            if not isinstance(bundle['policy_bundle'], str):
-                raise ValueError('Invalid policy bundle')
-            archive = stage / '.policy.tar.gz'
-            archive.write_bytes(base64.b64decode(bundle['policy_bundle'], validate=True))
-            destination = stage / 'config/policy'
-            destination.mkdir(parents=True, exist_ok=True, mode=0o700)
-            safe_extract(archive, destination)
-            archive.unlink(missing_ok=True)
-            private_tree(destination)
-        elif policy_enabled and (PROJECT / 'config/policy').is_dir():
-            shutil.copytree(PROJECT / 'config/policy', stage / 'config/policy')
         private_tree(stage / 'config')
         data = PROJECT / 'data'
         data.mkdir(mode=0o700, exist_ok=True)

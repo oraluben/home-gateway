@@ -1,4 +1,3 @@
-import base64
 import importlib.util
 import hashlib
 import io
@@ -59,12 +58,9 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(token.parent.stat().st_mode & 0o777, 0o700)
             self.assertFalse((token.parent / 'vpn-password').exists())
 
-    def test_snapshot_accepts_installed_policy_tree(self):
-        _, count = backup.inspect_snapshot(snapshot({
-            'config/policy/gateway-policy.yaml': b'rules: []',
-            'config/policy/rules/AI.list': b'DOMAIN,example.com',
-        }))
-        self.assertEqual(count, 6)
+    def test_snapshot_accepts_the_installed_policy_file(self):
+        _, count = backup.inspect_snapshot(snapshot({'config/policy.yaml': b'rules: []'}))
+        self.assertEqual(count, 5)
 
     def test_source_archive_excludes_operator_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -92,9 +88,12 @@ class PersistenceTests(unittest.TestCase):
             profile = pathlib.Path(directory) / 'profiles.json'
             profile.write_text(json.dumps({'vpn2': {'server': 'vpn.example.invalid', 'username': 'operator',
                                                    'credential': 'existing-vpn'}}))
+            policy = pathlib.Path(directory) / 'policy.yaml'
+            policy.write_text('rules:\n  - MATCH,DIRECT\n')
             config = {'runtime': {'vpn': {'attempts': 1}, 'subscription': {}, 'mihomo': {}, 'network': {}},
                       'network': {'address': '192.168.50.201/24'},
                       'vpn_profiles_file': str(profile), 'vpn_profile': 'vpn2',
+                      'policy_file': str(policy),
                       'secrets': {'subscription_url': 'sub', 'controller': 'panel'}}
             with patch.object(deploy, 'secret', side_effect=lambda entry: 'resolved-' + entry):
                 bundle = deploy.materialize(config)
@@ -104,29 +103,19 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(config['runtime']['subscription'], {})
             self.assertEqual(bundle['runtime']['network']['address'], '192.168.50.201/24')
             self.assertEqual(config['runtime']['network'], {})
+            self.assertEqual(bundle['policy'], policy.read_text())
 
-    def test_materialize_packages_policy_bundle_without_runtime_paths(self):
+    def test_materialize_requires_a_policy_file(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = pathlib.Path(directory)
-            policy = root / 'policy'
-            (policy / 'rules').mkdir(parents=True)
-            (policy / 'gateway-policy.yaml').write_text('schema: 1\n')
-            (policy / 'rules/internal.list').write_text('DOMAIN,example.com\n')
-            profile = root / 'profiles.json'
+            profile = pathlib.Path(directory) / 'profiles.json'
             profile.write_text(json.dumps({'vpn2': {'server': 'vpn.example.invalid', 'username': 'operator',
                                                    'credential': 'existing-vpn'}}))
-            config = {'runtime': {'vpn': {'attempts': 1}, 'subscription': {}, 'mihomo': {}, 'network': {},
-                                  'policy': {'enabled': True, 'file': 'policy/gateway-policy.yaml', 'roles': {}}},
-                      'policy_bundle': str(policy), 'network': {'address': '192.168.50.201/24'},
+            config = {'runtime': {'vpn': {}, 'subscription': {}, 'mihomo': {}, 'network': {}},
                       'vpn_profiles_file': str(profile), 'vpn_profile': 'vpn2',
                       'secrets': {'subscription_url': 'sub', 'controller': 'panel'}}
-            with patch.object(deploy, 'secret', side_effect=lambda entry: 'resolved-' + entry):
-                bundle = deploy.materialize(config)
-            self.assertIn('policy_bundle', bundle)
-            self.assertNotIn('policy_bundle', bundle['runtime'])
-            with tarfile.open(fileobj=io.BytesIO(base64.b64decode(bundle['policy_bundle']))) as archive:
-                self.assertEqual({entry.name for entry in archive.getmembers()},
-                                 {'gateway-policy.yaml', 'rules/internal.list'})
+            with patch.object(deploy, 'secret', side_effect=lambda entry: 'resolved-' + entry), \
+                    self.assertRaisesRegex(ValueError, 'policy_file'):
+                deploy.materialize(config)
 
     def test_guest_rejects_symlink_in_source_package(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -161,6 +150,7 @@ class PersistenceTests(unittest.TestCase):
                         'mihomo': {'binary_sha256': hashlib.sha256(b'binary').hexdigest()},
                         'dashboard': {'sha256': hashlib.sha256(b'ui').hexdigest()}}
             bundle = {'version': 'test', 'vpn_password': 'fake-test-value',
+                      'policy': 'rules:\n  - MATCH,DIRECT\n',
                       'runtime': {'network': {}, 'clash': {}, 'vpn': {},
                                   'subscription': {'enabled': False}, 'mihomo': {}}}
 
@@ -192,39 +182,6 @@ class PersistenceTests(unittest.TestCase):
             self.assertFalse((project / '.env').exists())
             self.assertFalse((project / 'config').exists())
             install_ui.assert_called_once()
-
-    def test_policy_archive_packages_relative_policy_tree(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = pathlib.Path(directory) / 'policy'
-            (root / 'rules').mkdir(parents=True)
-            (root / 'gateway-policy.yaml').write_text('schema: 1\n')
-            (root / 'rules/internal.list').write_text('DOMAIN,example.com\n')
-            config = {'policy_bundle': str(root),
-                      'runtime': {'policy': {'enabled': True, 'file': 'policy/gateway-policy.yaml', 'roles': {}}}}
-            body = deploy.policy_archive(config)
-            with tarfile.open(fileobj=io.BytesIO(base64.b64decode(body))) as archive:
-                self.assertEqual({entry.name for entry in archive.getmembers()},
-                                 {'gateway-policy.yaml', 'rules/internal.list'})
-
-    def test_policy_archive_rejects_incomplete_disabled_or_escaping_bundles(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = pathlib.Path(directory) / 'policy'
-            root.mkdir()
-            base = {'policy_bundle': str(root),
-                    'runtime': {'policy': {'enabled': True, 'file': 'policy/gateway-policy.yaml', 'roles': {}}}}
-            with self.assertRaisesRegex(ValueError, 'does not contain'):
-                deploy.policy_archive(base)
-            (root / 'gateway-policy.yaml').write_text('schema: 1\n')
-            outside = pathlib.Path(directory) / 'policy.yaml'
-            outside.write_text('schema: 1\n')
-            (root / 'linked').symlink_to(outside)
-            with self.assertRaisesRegex(ValueError, 'regular files'):
-                deploy.policy_archive(base)
-            (root / 'linked').unlink()
-            disabled = {'policy_bundle': str(root), 'runtime': {'policy': {'enabled': False, 'file': 'x'}}}
-            with self.assertRaisesRegex(ValueError, 'requires'):
-                deploy.policy_archive(disabled)
-
 
 if __name__ == '__main__':
     unittest.main()

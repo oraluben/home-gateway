@@ -1,6 +1,7 @@
 import copy
 import importlib.util
 import pathlib
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,8 @@ root = pathlib.Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('updater', root / 'update-subscription.py')
 updater = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(updater)
+sys.path.insert(0, str(root / 'image'))
+import configuration
 
 
 class SubscriptionTests(unittest.TestCase):
@@ -23,8 +26,14 @@ class SubscriptionTests(unittest.TestCase):
         self.runtime = self.directory / 'mihomo/generated.yaml'
         self.cache.write_bytes(b'previous-cache')
         self.runtime.write_bytes(b'previous-runtime')
+        (self.directory / 'policy.yaml').write_text(yaml.safe_dump({
+            'rules': ['MATCH,general-egress'],
+            'rule-providers': {},
+        }))
+        self.configuration = self.enterContext(patch.object(configuration, 'CONFIG', self.directory / 'gateway.yaml'))
         self.config = {'network': {'interface': 'eth0'},
                        'mihomo': {'external-controller': '192.168.1.201:9090', 'secret': 'test-key'},
+                       'policy': {'roles': {'general-egress': 'Main'}},
                        'subscription': {'enabled': True, 'url': 'https://example.invalid/subscription',
                                         'required_groups': ['AI', 'Main'],
                                         'fallback_filters': {'AI': 'US', 'Main': 'HK'}}}
