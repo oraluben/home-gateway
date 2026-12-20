@@ -26,6 +26,8 @@ pass 支持多行 JSON。初始化用 `pass insert --multiline home-gateway/depl
 
 qBittorrent 在代理设置中选择 SOCKS5，填写网关 LAN IP 与此端口，无需认证，并启用 BT/peer 连接使用该代理。这样“代理服务器”是家里的直连转发入口，出口不经过订阅节点。部署后用 `gatewayctl status` 检查 `direct_socks.ready`（要求 TCP 与 UDP 都已监听），再验证实际 Tracker、peer、DHT/uTP 和做种；只增加入口不会自动改变尚未配置的客户端。qBittorrent 代理模式下 UPnP/NAT-PMP 与入站连接能力可能受影响。
 
+`vpn_profiles_file` 也支持 yadm GPG filter 的加密 JSON 文件或 `.gpg` 文件。管理端只在内存中解密再渲染，不要求把整个 yadm 放进镜像，也不会改写加密的工作区文件。
+
 ### SSH 公钥
 
 `connection.AuthorizedKeysFile` 可指定管理端公钥文件，例如 `~/.ssh/authorized_keys`，也可以指向 yadm 管理的文件。`~` 按运行部署工具的管理端展开；Windows 的部署工具在 WSL 中读取文件。配置只保存路径，每次部署读取最新内容，首次 Hyper-V cloud-init 使用同一份列表。不配置此字段时，普通部署不会修改目标 SSH 授权。

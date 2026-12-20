@@ -24,6 +24,21 @@ def configuration():
 
 
 class PassConfigTests(unittest.TestCase):
+    def test_encrypted_profile_is_read_in_memory_without_changing_working_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'profiles.json'
+            encrypted = b'-----BEGIN PGP MESSAGE-----\npublic-test-placeholder'
+            path.write_bytes(encrypted)
+            with patch.object(common.subprocess, 'run', return_value=types.SimpleNamespace(
+                    returncode=0, stdout=b'{"vpn2":{"credential":"shared-password"}}')) as decrypt:
+                value = common.json_file(path)
+            self.assertEqual(value['vpn2']['credential'], 'shared-password')
+            self.assertEqual(path.read_bytes(), encrypted)
+            self.assertEqual(decrypt.call_args.args[0], ['gpg', '--batch', '--decrypt', str(path)])
+            with patch.object(common.subprocess, 'run', return_value=types.SimpleNamespace(returncode=2)), \
+                    self.assertRaisesRegex(RuntimeError, 'could not be decrypted'):
+                common.json_file(path)
+
     def test_default_pass_store_works_without_yadm_or_plaintext_config(self):
         with tempfile.TemporaryDirectory() as directory:
             store = pathlib.Path(directory) / 'store'

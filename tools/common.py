@@ -28,6 +28,18 @@ def json_object(body):
     return value
 
 
+def json_file(filename):
+    """Read plain JSON or a yadm GPG-filter file without plaintext staging."""
+    path = pathlib.Path(filename).expanduser()
+    body = path.read_bytes()
+    if path.suffix == '.gpg' or body.startswith(b'-----BEGIN PGP MESSAGE-----'):
+        result = subprocess.run(['gpg', '--batch', '--decrypt', str(path)], capture_output=True, timeout=30)
+        if result.returncode:
+            raise RuntimeError('Private configuration could not be decrypted; unlock GPG on the operator machine')
+        body = result.stdout
+    return json_object(body)
+
+
 def config_source(path=None):
     if path or os.environ.get('HOME_GATEWAY_DEPLOYMENT'):
         return str(path or os.environ['HOME_GATEWAY_DEPLOYMENT'])

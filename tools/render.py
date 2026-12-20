@@ -1,7 +1,6 @@
 """Deployment projection. Credential access is supplied by the operator edge."""
 import copy
-import pathlib
-from common import json_object, deployment_topology
+from common import json_object, json_file, deployment_topology
 from topology import component_enabled
 from vpn_auth import validate_totp
 
@@ -17,7 +16,7 @@ def render_bundle(config, resolve_secret):
         vpn.pop(key, None)
     if enabled['vpn']:
         profiles = (json_object(resolve_secret(config['vpn_profiles_pass'])) if config.get('vpn_profiles_pass')
-                    else json_object(pathlib.Path(config['vpn_profiles_file']).expanduser().read_text()))
+                    else json_file(config['vpn_profiles_file']))
         if 'profiles_pass' in profiles:
             profiles = json_object(resolve_secret(profiles['profiles_pass']))
         profile = profiles[config['vpn_profile']]
