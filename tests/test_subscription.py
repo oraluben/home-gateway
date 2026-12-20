@@ -26,7 +26,8 @@ class SubscriptionTests(unittest.TestCase):
         self.runtime = self.directory / 'mihomo/generated.yaml'
         self.cache.write_bytes(b'previous-cache')
         self.runtime.write_bytes(b'previous-runtime')
-        (self.directory / 'policy.yaml').write_text(yaml.safe_dump({
+        (self.directory / 'policy').mkdir()
+        (self.directory / 'policy/policy.yaml').write_text(yaml.safe_dump({
             'rules': ['MATCH,general-egress'],
             'rule-providers': {},
         }))

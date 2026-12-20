@@ -20,7 +20,7 @@ def configuration():
             'runtime': {'network': {'interface': 'enp1s0'}, 'vpn': {}, 'subscription': {},
                         'mihomo': {'external-controller': '192.168.50.201:9090', 'secret': 'PRIVATE-PANEL'}},
             'vpn_profiles_pass': 'vpn/profiles', 'vpn_profile': 'vpn2',
-            'policy_file': str(ROOT / 'tests/fixtures/policy.yaml'),
+            'policy_dir': str(ROOT / 'tests/fixtures/policy'),
             'secrets': {'subscription_url': 'sub', 'controller': 'panel'}}
 
 

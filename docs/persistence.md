@@ -8,13 +8,13 @@ pass 支持多行 JSON。初始化用 `pass insert --multiline home-gateway/depl
 
 私有 Git/yadm 只需跟踪所需的 `.password-store/**/*.gpg` 与 `.gpg-id`，不跟踪明文部署配置或生成的管理缓存。迁移到另一台管理机可以仅带上这些加密文件和相应 SSH/GPG 密钥，无需同步其余 dotfiles。工具尊重 `PASSWORD_STORE_DIR`；默认使用 `~/.password-store`。收件人列表决定谁能解密，加密文件和私人网络信息仍应留在私有仓库。
 
-操作机部署配置的 `policy_file` 指向由 yadm 导出的单文件策略；部署工具把它送入目标 `/opt/home-gateway/config/policy.yaml`。策略源仍是 yadm，网关运行时不读取 yadm、pass 或 GPG。策略是必需输入，订阅只提供节点和代理分组。
+操作机部署配置的 `policy_dir` 指向 yadm 为网关主机选出的策略目录；部署工具把它送入目标 `/opt/home-gateway/config/policy/`。策略源仍是 yadm，网关运行时不读取 yadm、pass 或 GPG。策略是必需输入，订阅只提供节点和代理分组。
 
 成功部署后，工具生成本地 `~/.config/home-gateway/deployment.json`，仅包含地址、SSH/虚拟机参数、接口/控制器地址以及部署 pass 条目的名称。状态、日志、重试等维护动作可用这个缓存，不要求再次解锁 GPG。部署总是重新读取 pass，成功后刷新缓存。Windows 首次使用时自动生成缓存；Linux/WSL 也可运行 `python3 tools/config.py --write-operator ~/.config/home-gateway/deployment.json`。缓存不包含 VPN 服务端/用户名、订阅 URL、密码或 API 密钥，无需手写或提交 Git。
 
 多个网关可以分别保存 pass 条目，用 `--config pass:<条目>` 选择。旧的明文 JSON 文件与 `vpn_profiles_file` 仍兼容，但新部署无需创建它们。Linux SSH 默认读取 `~/.ssh/home-gateway_ed25519` 与 `~/.ssh/home-gateway_known_hosts`；WSL 未配置自身密钥时可复用 Windows 的对应文件。特殊传输路径仍支持显式覆盖，参见 [平台说明](hosts.md)。
 
-部署把最小配置渲染成 `/opt/home-gateway/config/gateway.yaml`，密码放在 `config/secrets/vpn-password`，目录权限为 0700，文件为 0600。策略文件固定为 `config/policy.yaml`。运行状态写入 `data/`。
+部署把最小配置渲染成 `/opt/home-gateway/config/gateway.yaml`，密码放在 `config/secrets/vpn-password`，目录权限为 0700，文件为 0600。策略目录固定为 `config/policy/`。运行状态写入 `data/`。
 
 密码库更新不会主动改动运行中的 VM；重新部署后生效。订阅则由 VM 每日直接刷新，不需要操作机在线。
 

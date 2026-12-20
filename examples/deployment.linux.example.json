@@ -19,7 +19,7 @@
     "subscription_url": "home-gateway/subscription-url",
     "controller": "home-gateway/controller"
   },
-  "policy_file": "~/.local/state/home-gateway/gateway-policy.yaml",
+  "policy_dir": "~/.config/net-policy/gateway",
   "runtime": {
     "network": {
       "tailscale_exit": false,

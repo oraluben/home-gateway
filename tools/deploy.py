@@ -5,6 +5,7 @@ import copy
 import io
 import importlib
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -44,11 +45,39 @@ def materialize(config):
         raise ValueError('VPN profile requires a password or a TOTP token')
     runtime['subscription']['url'] = secret(config['secrets']['subscription_url'])
     runtime['mihomo']['secret'] = secret(config['secrets']['controller'])
-    policy_file = config.get('policy_file')
-    if not isinstance(policy_file, str) or not policy_file:
-        raise ValueError('policy_file is required for deployment')
-    bundle['policy'] = pathlib.Path(policy_file).expanduser().read_text()
+    policy_dir = config.get('policy_dir')
+    if not isinstance(policy_dir, str) or not policy_dir:
+        raise ValueError('policy_dir is required for deployment')
+    bundle['policy_dir'] = policy_archive(policy_dir)
     return bundle
+
+
+def policy_archive(source):
+    root = pathlib.Path(source).expanduser()
+    if not root.is_dir():
+        raise ValueError('Policy directory is missing')
+    if not (root / 'policy.yaml').is_file():
+        raise ValueError('Policy directory does not contain policy.yaml')
+    files = []
+    for directory, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        directory = pathlib.Path(directory)
+        for name in dirnames:
+            if (directory / name).is_symlink():
+                raise ValueError('Policy directory must not contain symlinked directories')
+        for name in sorted(filenames):
+            path = directory / name
+            if not path.is_file():
+                continue
+            files.append(path)
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode='w:gz') as archive:
+        for path in files:
+            body = path.read_bytes()
+            entry = tarfile.TarInfo(path.relative_to(root).as_posix())
+            entry.size, entry.mode, entry.mtime = len(body), 0o600, 0
+            archive.addfile(entry, io.BytesIO(body))
+    return base64.b64encode(stream.getvalue()).decode()
 
 
 def source_archive():

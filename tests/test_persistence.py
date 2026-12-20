@@ -58,9 +58,12 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(token.parent.stat().st_mode & 0o777, 0o700)
             self.assertFalse((token.parent / 'vpn-password').exists())
 
-    def test_snapshot_accepts_the_installed_policy_file(self):
-        _, count = backup.inspect_snapshot(snapshot({'config/policy.yaml': b'rules: []'}))
-        self.assertEqual(count, 5)
+    def test_snapshot_accepts_the_installed_policy_tree(self):
+        _, count = backup.inspect_snapshot(snapshot({
+            'config/policy/policy.yaml': b'rules: []',
+            'config/policy/rules/ai.list': b'DOMAIN,example.com\n',
+        }))
+        self.assertEqual(count, 6)
 
     def test_source_archive_excludes_operator_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -88,12 +91,13 @@ class PersistenceTests(unittest.TestCase):
             profile = pathlib.Path(directory) / 'profiles.json'
             profile.write_text(json.dumps({'vpn2': {'server': 'vpn.example.invalid', 'username': 'operator',
                                                    'credential': 'existing-vpn'}}))
-            policy = pathlib.Path(directory) / 'policy.yaml'
-            policy.write_text('rules:\n  - MATCH,DIRECT\n')
+            policy = pathlib.Path(directory) / 'policy'
+            policy.mkdir()
+            (policy / 'policy.yaml').write_text('rules:\n  - MATCH,DIRECT\n')
             config = {'runtime': {'vpn': {'attempts': 1}, 'subscription': {}, 'mihomo': {}, 'network': {}},
                       'network': {'address': '192.168.50.201/24'},
                       'vpn_profiles_file': str(profile), 'vpn_profile': 'vpn2',
-                      'policy_file': str(policy),
+                      'policy_dir': str(policy),
                       'secrets': {'subscription_url': 'sub', 'controller': 'panel'}}
             with patch.object(deploy, 'secret', side_effect=lambda entry: 'resolved-' + entry):
                 bundle = deploy.materialize(config)
@@ -103,9 +107,10 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(config['runtime']['subscription'], {})
             self.assertEqual(bundle['runtime']['network']['address'], '192.168.50.201/24')
             self.assertEqual(config['runtime']['network'], {})
-            self.assertEqual(bundle['policy'], policy.read_text())
+            with tarfile.open(fileobj=io.BytesIO(deploy.base64.b64decode(bundle['policy_dir']))) as archive:
+                self.assertEqual({entry.name for entry in archive.getmembers()}, {'policy.yaml'})
 
-    def test_materialize_requires_a_policy_file(self):
+    def test_materialize_requires_a_policy_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             profile = pathlib.Path(directory) / 'profiles.json'
             profile.write_text(json.dumps({'vpn2': {'server': 'vpn.example.invalid', 'username': 'operator',
@@ -114,8 +119,22 @@ class PersistenceTests(unittest.TestCase):
                       'vpn_profiles_file': str(profile), 'vpn_profile': 'vpn2',
                       'secrets': {'subscription_url': 'sub', 'controller': 'panel'}}
             with patch.object(deploy, 'secret', side_effect=lambda entry: 'resolved-' + entry), \
-                    self.assertRaisesRegex(ValueError, 'policy_file'):
+                    self.assertRaisesRegex(ValueError, 'policy_dir'):
                 deploy.materialize(config)
+
+    def test_policy_archive_keeps_files_and_rejects_symlinked_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory) / 'policy'
+            (root / 'rules').mkdir(parents=True)
+            (root / 'policy.yaml').write_text('rules: []\n')
+            (root / 'rules/ai.list').write_text('DOMAIN,example.com\n')
+            body = deploy.policy_archive(str(root))
+            with tarfile.open(fileobj=io.BytesIO(deploy.base64.b64decode(body))) as archive:
+                self.assertEqual({entry.name for entry in archive.getmembers()},
+                                 {'policy.yaml', 'rules/ai.list'})
+            (root / 'linked').symlink_to(root / 'rules')
+            with self.assertRaisesRegex(ValueError, 'symlinked directories'):
+                deploy.policy_archive(str(root))
 
     def test_guest_rejects_symlink_in_source_package(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -150,11 +169,16 @@ class PersistenceTests(unittest.TestCase):
                         'mihomo': {'binary_sha256': hashlib.sha256(b'binary').hexdigest()},
                         'dashboard': {'sha256': hashlib.sha256(b'ui').hexdigest()}}
             bundle = {'version': 'test', 'vpn_password': 'fake-test-value',
-                      'policy': 'rules:\n  - MATCH,DIRECT\n',
+                      'policy_dir': deploy.policy_archive(str(ROOT / 'tests/fixtures/policy')),
                       'runtime': {'network': {}, 'clash': {}, 'vpn': {},
                                   'subscription': {'enabled': False}, 'mihomo': {}}}
 
-            def unpack(_, stage):
+            real_safe_extract = installer.safe_extract
+
+            def unpack(source, stage):
+                if stage.name == 'policy':
+                    real_safe_extract(source, stage)
+                    return
                 for name, body in {'versions.json': json.dumps(versions).encode(),
                                    'image/mihomo': b'binary', 'image/vpn-hook.py': b'# hook\n',
                                    'image/diagnostics.py': b'# diagnostics\n',

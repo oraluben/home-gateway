@@ -10,10 +10,17 @@ import tarfile
 import uuid
 from common import ROOT, operator_deployment, remote
 
-STATE_FILES = {'snapshot.json', 'versions.json', 'config/gateway.yaml', 'config/policy.yaml',
+STATE_FILES = {'snapshot.json', 'versions.json', 'config/gateway.yaml',
                'config/secrets/vpn-password', 'config/secrets/vpn-token',
                'data/subscription/current.yaml', 'data/subscription/previous.yaml'}
 STATE_FILES.update('data/mihomo/' + name for name in ('geoip.dat', 'geosite.dat', 'Country.mmdb', 'ASN.mmdb'))
+
+
+def allowed_state(name):
+    if name in STATE_FILES:
+        return True
+    path = pathlib.PurePosixPath(name)
+    return path.parts[:2] == ('config', 'policy') and len(path.parts) > 2 and '..' not in path.parts
 
 
 def inspect_snapshot(body):
@@ -21,7 +28,7 @@ def inspect_snapshot(body):
         entries = archive.getmembers()
         if len({entry.name for entry in entries}) != len(entries):
             raise ValueError('Duplicate snapshot entries')
-        if any(not entry.isfile() or entry.name not in STATE_FILES for entry in entries):
+        if any(not entry.isfile() or not allowed_state(entry.name) for entry in entries):
             raise ValueError('Unexpected snapshot contents')
         names = {entry.name for entry in entries}
         if not {'snapshot.json', 'versions.json', 'config/gateway.yaml', 'data/subscription/current.yaml'} <= names:

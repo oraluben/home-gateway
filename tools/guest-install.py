@@ -124,10 +124,17 @@ def main():
             (stage / 'image' / name).chmod(0o755)
         config = bundle['runtime']
         write(stage / 'config/gateway.yaml', yaml.safe_dump(config, allow_unicode=True, sort_keys=False).encode())
-        policy = bundle.get('policy')
-        if not isinstance(policy, str) or not policy.strip():
-            raise ValueError('Gateway policy is required')
-        write(stage / 'config/policy.yaml', policy.encode())
+        policy_dir = bundle.get('policy_dir')
+        if not isinstance(policy_dir, str) or not policy_dir:
+            raise ValueError('Gateway policy directory is required')
+        archive = stage / '.policy.tar.gz'
+        archive.write_bytes(base64.b64decode(policy_dir, validate=True))
+        destination = stage / 'config/policy'
+        destination.mkdir(parents=True, exist_ok=True, mode=0o700)
+        safe_extract(archive, destination)
+        archive.unlink(missing_ok=True)
+        if not (destination / 'policy.yaml').is_file():
+            raise ValueError('Gateway policy directory is missing policy.yaml')
         write_vpn_secrets(stage, bundle)
         private_tree(stage / 'config')
         data = PROJECT / 'data'

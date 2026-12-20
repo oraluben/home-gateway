@@ -113,7 +113,8 @@ class GatewayPolicyTests(unittest.TestCase):
             configuration.render_mihomo(config, self.subscription, policy=self.policy)
 
     def test_fixed_policy_file_is_loaded_from_the_config_directory(self):
-        (self.directory / 'policy.yaml').write_text(yaml.safe_dump({
+        (self.directory / 'policy').mkdir()
+        (self.directory / 'policy/policy.yaml').write_text(yaml.safe_dump({
             'rules': ['RULE-SET,internal,internal-egress', 'MATCH,general-egress'],
             'rule-providers': {'internal': {'type': 'inline', 'behavior': 'classical',
                                              'payload': ['DOMAIN-SUFFIX,internal.example']}},
@@ -127,6 +128,20 @@ class GatewayPolicyTests(unittest.TestCase):
         with patch.object(configuration, 'CONFIG', self.directory / 'gateway.yaml'):
             with self.assertRaisesRegex(ValueError, 'missing'):
                 configuration.render_mihomo(self.config, self.subscription)
+
+    def test_fixed_policy_file_resolves_file_rule_providers(self):
+        policy = self.directory / 'policy'
+        (policy / 'rules').mkdir(parents=True)
+        (policy / 'rules/internal.list').write_text('DOMAIN-SUFFIX,internal.example\n')
+        (policy / 'policy.yaml').write_text(yaml.safe_dump({
+            'rules': ['RULE-SET,internal,internal-egress', 'MATCH,general-egress'],
+            'rule-providers': {'internal': {'type': 'file', 'behavior': 'classical',
+                                             'format': 'text', 'path': './rules/internal.list'}},
+        }))
+        with patch.object(configuration, 'CONFIG', self.directory / 'gateway.yaml'):
+            result = configuration.render_mihomo(self.config, self.subscription)
+        self.assertEqual(result['rule-providers']['internal']['path'],
+                         str((policy / 'rules/internal.list').resolve()))
 
     def test_policy_requires_a_role_mapping(self):
         config = copy.deepcopy(self.config)
@@ -145,13 +160,38 @@ class GatewayPolicyTests(unittest.TestCase):
                         'MATCH,general-egress']}, 'final'),
             ({'rules': ['GEOSITE,cn,unknown', 'MATCH,general-egress']}, 'undeclared role'),
             ({'rules': ['RULE-SET,missing,DIRECT', 'MATCH,general-egress']}, 'unknown rule provider'),
-            ({'rules': ['MATCH,DIRECT'], 'rule-providers': {'internal': {'type': 'file', 'path': 'x'}}}, 'inline'),
+            ({'rules': ['MATCH,DIRECT'], 'rule-providers': {'internal': {'type': 'http', 'url': 'x'}}}, 'inline or file'),
             ({'rules': ['MATCH,DIRECT'], 'rule-providers': {'internal': {'type': 'inline'}}}, 'payload'),
             ({'rules': ['MATCH,DIRECT'], 'schema': 1}, 'Unsupported'),
         ]
         for policy, message in cases:
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 configuration.validate_policy(policy, self.config['policy']['roles'])
+
+    def test_file_rule_providers_resolve_inside_the_policy_directory(self):
+        (self.directory / 'rules').mkdir()
+        (self.directory / 'rules/internal.list').write_text('DOMAIN-SUFFIX,internal.example\n')
+        policy = {
+            'rules': ['RULE-SET,internal,internal-egress', 'MATCH,general-egress'],
+            'rule-providers': {'internal': {'type': 'file', 'behavior': 'classical',
+                                             'format': 'text', 'path': './rules/internal.list'}},
+        }
+        result = configuration.validate_policy(policy, self.config['policy']['roles'], self.directory)
+        self.assertEqual(result['rule-providers']['internal']['path'],
+                         str((self.directory / 'rules/internal.list').resolve()))
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            configuration.validate_policy({
+                'rules': ['MATCH,DIRECT'],
+                'rule-providers': {'internal': {'type': 'file', 'path': './rules/missing.list'}},
+            }, self.config['policy']['roles'], self.directory)
+        base = self.directory / 'policy'
+        base.mkdir()
+        (self.directory / 'outside.list').write_text('DOMAIN,example.com\n')
+        with self.assertRaisesRegex(ValueError, 'escapes'):
+            configuration.validate_policy({
+                'rules': ['MATCH,DIRECT'],
+                'rule-providers': {'internal': {'type': 'file', 'path': '../outside.list'}},
+            }, self.config['policy']['roles'], base)
 
 
 if __name__ == '__main__':

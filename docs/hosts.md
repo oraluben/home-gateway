@@ -28,7 +28,7 @@ pass 部署条目使用 `host: {"backend": "hyperv", "hyperv": {...}}`，描述�
 
 ## Linux 主机
 
-使用 `examples/deployment.linux.example.json`。它不需要 Hyper-V、WSL、虚拟机参数或 SSH 公钥注入字段。操作机的 SSH 私钥与 known_hosts 支持 `~`；`runtime.network.interface` 填实际的网卡名，例如 `enp1s0`。不要把配置中的示例接口照搬到目标。分流规则由 `runtime.policy.roles` 映射，并通过操作机上的单文件 `policy_file` 提供；见 [策略文件](policy.md)。
+使用 `examples/deployment.linux.example.json`。它不需要 Hyper-V、WSL、虚拟机参数或 SSH 公钥注入字段。操作机的 SSH 私钥与 known_hosts 支持 `~`；`runtime.network.interface` 填实际的网卡名，例如 `enp1s0`。不要把配置中的示例接口照搬到目标。分流规则由 `runtime.policy.roles` 映射，并通过操作机上的 `policy_dir` 目录提供；见 [策略文件](policy.md)。
 
 部署前在目标完成：
 

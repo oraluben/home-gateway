@@ -65,7 +65,7 @@ class SshAccessTests(unittest.TestCase):
                       'network': {'address': '192.168.50.201/24', 'gateway': '192.168.50.1', 'dns': ['192.168.50.1']},
                       'runtime': {'network': {'interface': 'eth0'}, 'vpn': {}, 'subscription': {}, 'mihomo': {}},
                       'vpn_profiles_pass': 'profiles', 'vpn_profile': 'vpn2',
-                      'policy_file': str(ROOT / 'tests/fixtures/policy.yaml'),
+                      'policy_dir': str(ROOT / 'tests/fixtures/policy'),
                       'secrets': {'subscription_url': 'sub', 'controller': 'panel'}}
             before = copy.deepcopy(config)
             values = {'profiles': json.dumps({'vpn2': {'server': 'vpn.example.invalid', 'username': 'operator', 'credential': 'pw'}}),

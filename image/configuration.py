@@ -1,4 +1,5 @@
 import copy
+import pathlib
 import yaml
 from network import DATA, controller_listener, tailscale_exit_enabled
 from runtime import CONFIG
@@ -9,8 +10,12 @@ POLICY_FIELDS = {'rules', 'rule-providers'}
 BUILTIN_TARGETS = {'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE'}
 
 
+def policy_dir():
+    return CONFIG.parent / 'policy'
+
+
 def policy_file():
-    return CONFIG.parent / 'policy.yaml'
+    return policy_dir() / 'policy.yaml'
 
 
 def _role_mapping(config):
@@ -36,7 +41,7 @@ def _rule_reference(rule):
     return (fields[1] if kind == 'RULE-SET' else None), fields[2]
 
 
-def validate_policy(value, roles):
+def validate_policy(value, roles, base=None):
     if not isinstance(value, dict):
         raise ValueError('Gateway policy must be a mapping')
     extra = sorted(set(value) - POLICY_FIELDS)
@@ -58,11 +63,29 @@ def validate_policy(value, roles):
     for name, provider in providers.items():
         if not isinstance(name, str) or not name or not isinstance(provider, dict):
             raise ValueError('Invalid gateway policy rule provider')
-        if provider.get('type') != 'inline':
-            raise ValueError('Gateway policy rule providers must be inline')
-        payload = provider.get('payload')
-        if not isinstance(payload, list) or any(not isinstance(entry, str) for entry in payload):
-            raise ValueError('Inline gateway policy rule provider payload must be a list of strings')
+        kind = provider.get('type')
+        if kind == 'inline':
+            payload = provider.get('payload')
+            if not isinstance(payload, list) or any(not isinstance(entry, str) for entry in payload):
+                raise ValueError('Inline gateway policy rule provider payload must be a list of strings')
+        elif kind == 'file':
+            path = provider.get('path')
+            if not isinstance(path, str) or not path:
+                raise ValueError('File gateway policy rule provider needs a path')
+            if base is None:
+                if not pathlib.Path(path).is_absolute():
+                    raise ValueError('Relative gateway policy rule-provider path requires a policy directory')
+            else:
+                root = pathlib.Path(base).resolve()
+                target = pathlib.Path(path)
+                resolved = (target if target.is_absolute() else root / target).resolve()
+                if not resolved.is_relative_to(root):
+                    raise ValueError('Gateway policy rule-provider path escapes the policy directory')
+                if not resolved.is_file():
+                    raise ValueError('Gateway policy rule-provider file is missing: ' + name)
+                provider['path'] = str(resolved)
+        else:
+            raise ValueError('Gateway policy rule providers must be inline or file')
     allowed_targets = set(roles) | BUILTIN_TARGETS
     for rule in rules:
         rule_set, target = _rule_reference(rule)
@@ -81,7 +104,7 @@ def load_policy(config):
         raise ValueError('Gateway policy file is missing') from None
     except yaml.YAMLError:
         raise ValueError('Gateway policy file is not valid YAML') from None
-    return validate_policy(body, _role_mapping(config))
+    return validate_policy(body, _role_mapping(config), path.parent)
 
 
 def render_mihomo(config, subscription=None, policy=None):
