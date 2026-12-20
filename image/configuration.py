@@ -1,7 +1,7 @@
 import copy
 import yaml
 from runtime import DATA
-from firewall import controller_listener
+from ingress import controller_listener, direct_socks_listener
 from topology import Topology
 
 SUBSCRIPTION_SECTIONS = ('proxies', 'proxy-groups', 'rules', 'proxy-providers', 'rule-providers')
@@ -54,4 +54,7 @@ def render_mihomo(config, subscription=None):
     for key in ('external-controller-pipe', 'external-controller-unix', 'external-controller-tls',
                 'redir-port', 'port', 'socks-port', 'listeners'):
         mihomo.pop(key, None)
+    listener = direct_socks_listener(config)
+    if listener:
+        mihomo['listeners'] = [listener]
     return mihomo

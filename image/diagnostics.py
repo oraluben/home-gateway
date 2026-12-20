@@ -4,6 +4,7 @@ import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import json
+import ipaddress
 import pathlib
 import sqlite3
 import subprocess
@@ -14,6 +15,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from network import proxy_routing_status, TAILSCALE_INTERFACE
 from topology import Topology, component_enabled
 from runtime import DATA, load_config
+from ingress import direct_socks_listener
 
 ACTIONS = ('status', 'check', 'logs-vpn', 'logs-clash', 'retry-vpn', 'retry-clash', 'stop-vpn', 'stop-clash',
            'usage', 'usage-status', 'logs-usage', 'retry-usage', 'stop-usage')
@@ -28,6 +30,25 @@ def read_json(name):
 
 def command(args):
     return subprocess.run(args, capture_output=True, text=True, timeout=10)
+
+
+def direct_socks_status(config):
+    listener = direct_socks_listener(config)
+    if listener is None:
+        return {'enabled': False}
+    address = ipaddress.IPv4Address(listener['listen']).packed[::-1].hex().upper()
+    endpoint = address + ':' + format(listener['port'], '04X')
+    sockets = {}
+    for protocol, state in (('tcp', '0A'), ('udp', '07')):
+        try:
+            rows = pathlib.Path('/proc/net/' + protocol).read_text().splitlines()[1:]
+            sockets[protocol] = any(len(fields := row.split()) > 3 and fields[1].upper() == endpoint
+                                    and fields[3] == state for row in rows)
+        except OSError:
+            sockets[protocol] = False
+    return {'enabled': True, 'host': listener['listen'], 'port': listener['port'],
+            'tcp_listening': sockets['tcp'], 'udp_listening': sockets['udp'],
+            'ready': all(sockets.values())}
 
 
 def usage_status():
@@ -93,6 +114,7 @@ def status():
             'proxy_routing': routing, 'proxy_rules_present': proxy_rules,
             'base_rules_present': base_rules, 'forwarding_enabled': forwarding,
             'source_validation': source_validation,
+            'direct_socks': direct_socks_status(config),
             'tailscale_exit': {'configured': remote_exit, 'ipv4_only': True,
                               'interface_present': pathlib.Path('/sys/class/net/' + TAILSCALE_INTERFACE).exists(),
                               'route_policy': route_policy, 'route_policy_age_seconds': route_age,
@@ -123,6 +145,10 @@ def print_status(value):
     if not value['source_validation']['ready']:
         print('Source validation: src_valid_mark conflicts with transparent routing; inspect host services')
     print('Base forwarding: ' + ('ready' if value['forwarding_enabled'] and value['base_rules_present'] else 'incomplete'))
+    direct = value.get('direct_socks') or {}
+    if direct.get('enabled'):
+        print(f'Direct SOCKS: {direct["host"]}:{direct["port"]}; '
+              + ('TCP/UDP ready' if direct['ready'] else 'listener incomplete'))
     host_policy = value.get('network_policy') or {}
     print('Host network policy: ' + ('ready' if host_policy.get('fresh') and host_policy.get('state') == 'ready' else 'stale or failed'))
     if value.get('tailscale_exit', {}).get('configured'):
@@ -213,6 +239,9 @@ def main(argv=None):
             return 1
         host_policy = value.get('network_policy') or {}
         if not host_policy.get('fresh') or host_policy.get('state') != 'ready':
+            return 1
+        direct = value.get('direct_socks') or {}
+        if direct.get('enabled') and not direct.get('ready'):
             return 1
         controller = value['controller'] or {}
         if 'vpn' in controller.get('components', {}) and not controller.get('vpn_connected'):

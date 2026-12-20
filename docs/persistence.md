@@ -20,6 +20,12 @@ pass 支持多行 JSON。初始化用 `pass insert --multiline home-gateway/depl
 
 需要补充上游订阅尚未覆盖的精确分流时，可在私有部署条目的 `runtime.clash.prepend_rules` 保存 Clash 规则字符串，例如 `["DOMAIN,app.example.invalid,AI"]`。目标分组名使用实际订阅中的名字。它们在生成配置时置于订阅规则之前，相同规则不会重复；原始订阅缓存保持原样，节点、分组和其余规则仍自动同步。不要用 `runtime.mihomo.rules` 覆盖整份订阅规则。修改私有条目后重新部署，之后的重启和订阅更新都会继续应用；若目标分组被上游删除，Mihomo 校验会拒绝更新并保留上次有效配置。
 
+### 专用直连 SOCKS5
+
+在私有部署条目设置 `runtime.clash.direct_socks: {"enabled": true, "port": 17890}`，可增加一个名为 `direct-socks` 的入口。它只绑定网关的 LAN IPv4，TCP/UDP 固定交给 `DIRECT`，不受普通订阅分流规则或全局代理模式影响。基础防火墙只允许本机及 `network.clients` 指定的 LAN 来源访问；不开放给 Tailscale 入口。原有回环 mixed/TPROXY 端口不变，也不接受上游订阅自带的任意监听配置。
+
+qBittorrent 在代理设置中选择 SOCKS5，填写网关 LAN IP 与此端口，无需认证，并启用 BT/peer 连接使用该代理。这样“代理服务器”是家里的直连转发入口，出口不经过订阅节点。部署后用 `gatewayctl status` 检查 `direct_socks.ready`（要求 TCP 与 UDP 都已监听），再验证实际 Tracker、peer、DHT/uTP 和做种；只增加入口不会自动改变尚未配置的客户端。qBittorrent 代理模式下 UPnP/NAT-PMP 与入站连接能力可能受影响。
+
 ### SSH 公钥
 
 `connection.AuthorizedKeysFile` 可指定管理端公钥文件，例如 `~/.ssh/authorized_keys`，也可以指向 yadm 管理的文件。`~` 按运行部署工具的管理端展开；Windows 的部署工具在 WSL 中读取文件。配置只保存路径，每次部署读取最新内容，首次 Hyper-V cloud-init 使用同一份列表。不配置此字段时，普通部署不会修改目标 SSH 授权。

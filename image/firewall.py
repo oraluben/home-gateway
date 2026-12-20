@@ -2,6 +2,7 @@
 import ipaddress
 from topology import Topology, component_enabled, interface_name
 from runtime import effective_policy
+from ingress import controller_listener, direct_socks_listener
 
 MARK = '0x7001'
 TAILSCALE_INTERFACE = 'tailscale0'
@@ -10,18 +11,6 @@ TAILSCALE_CLIENTS = '100.64.0.0/10'
 
 def tailscale_exit_enabled(config):
     return Topology.parse(config['network']).tailscale_exit
-
-
-def controller_listener(config):
-    host, separator, port = config.get('mihomo', {}).get('external-controller', '127.0.0.1:9090').rpartition(':')
-    address = ipaddress.IPv4Address(host)
-    port = int(port)
-    if not separator or not 1 <= port <= 65535 or address.is_unspecified or address.is_multicast:
-        raise ValueError('The controller must bind to a specific IPv4 address and valid port')
-    secret = config.get('mihomo', {}).get('secret')
-    if not address.is_loopback and (not isinstance(secret, str) or not secret.strip()):
-        raise ValueError('A LAN controller requires an access key')
-    return str(address), port
 
 
 def corporate_networks(config, policy):
@@ -67,10 +56,21 @@ def render_base(config, policy):
     ip daddr {controller_address} tcp dport {controller_port} iifname "{lan}" ip saddr @clients accept
     ip daddr {controller_address} tcp dport {controller_port} counter reject with tcp reset
   }}'''
+    direct_guard = ''
+    listener = direct_socks_listener(config)
+    if listener:
+        address, port = listener['listen'], listener['port']
+        direct_guard = f'''
+  chain direct_socks_guard {{
+    type filter hook input priority -5; policy accept;
+    ip daddr {address} meta l4proto {{ tcp, udp }} th dport {port} iifname "lo" accept
+    ip daddr {address} meta l4proto {{ tcp, udp }} th dport {port} iifname "{lan}" ip saddr @clients accept
+    ip daddr {address} meta l4proto {{ tcp, udp }} th dport {port} counter reject
+  }}'''
     return f'''table inet home_gateway_base {{
   set clients {{ type ipv4_addr; flags interval; auto-merge; elements = {{ {clients} }}; }}
   set corporate {{ type ipv4_addr; flags interval; auto-merge; {corporate_elements} }}
-{controller_guard}
+{controller_guard}{direct_guard}
   chain forward_guard {{
     type filter hook forward priority -5; policy accept;
 {guard}{remote_guard}{ipv6_guard}\

@@ -294,6 +294,11 @@ def main():
                                    and usage_status.get('committed_history_instance') == usage_status.get('history_instance')
                                    and time.time() * 1000 - usage_status.get('updated_ms', 0) < 10000)
                 if recent and proxy_ready and vpn_ready and usage_ready:
+                    from diagnostics import direct_socks_status
+                    direct = direct_socks_status(config)
+                    if direct.get('enabled') and not direct['ready']:
+                        time.sleep(1)
+                        continue
                     break
                 time.sleep(1)
             else:
