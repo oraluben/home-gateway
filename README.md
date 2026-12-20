@@ -127,7 +127,7 @@ Windows 的便捷入口使用同一套维护动作；面板入口额外处理 Wi
 
 局域网直接打开 `http://<网关-IP>:9090/ui/`。API 根路径返回 `Unauthorized` 是正常的；在面板中填写密钥。Linux 操作机可用 `pass -c <面板凭据项目>` 复制密钥。节点选择在面板里调整；分组和规则来自上游订阅。用 `pass edit home-gateway/deployment` 修改配置，重新部署后生效；订阅本身仍由网关定时刷新。
 
-维护与恢复：[docs/persistence.md](docs/persistence.md)。组件与故障边界：[docs/architecture.md](docs/architecture.md)。第三方许可：[THIRD_PARTY.md](THIRD_PARTY.md)。
+维护与恢复：[docs/persistence.md](docs/persistence.md)。组件与故障边界：[docs/architecture.md](docs/architecture.md)。分流策略文件与角色映射：[docs/policy.md](docs/policy.md)。第三方许可：[THIRD_PARTY.md](THIRD_PARTY.md)。
 
 Windows 有线网络故障可运行 `./Host-Network.ps1` 导出检查报告；提前以管理员身份运行 `./Host-Network.ps1 -EnableLogging` 开启有大小上限的 DHCP 详细日志，故障后拿回主机仍可查看。详见 [平台部署说明](docs/hosts.md)。
 
