@@ -37,7 +37,7 @@ def openconnect_command(vpn, config_directory):
     command = ['openconnect', '--non-inter',
                '--reconnect-timeout=' + str(vpn.get('reconnect_timeout', 30)),
                '--interface=' + vpn['interface'], '--user=' + vpn['username'],
-               '--script=/app/vpn-hook.py']
+               '--script=' + str(pathlib.Path(__file__).with_name('vpn-hook.py'))]
     password = file_path('password_file') if vpn.get('password_file') else None
     if password:
         command.append('--passwd-on-stdin')

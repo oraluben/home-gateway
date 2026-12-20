@@ -38,7 +38,7 @@ def main():
         path = '/tmp/home-gateway-tailscale-' + uuid.uuid4().hex + '.py'
         remote(config, 'umask 077; cat > ' + path, (ROOT / 'hosts/linux/tailscale.py').read_bytes())
         try:
-            result = subprocess.run(ssh_command(config) + ['sudo python3 ' + path],
+            result = subprocess.run(ssh_command(config) + ['sudo /usr/bin/python3 ' + path],
                                     input=(ROOT / 'hosts/tailscale-versions.json').read_bytes(),
                                     capture_output=True, timeout=900)
             if result.returncode:
@@ -46,7 +46,7 @@ def main():
             print(json.dumps(json.loads(result.stdout), indent=2))
         finally:
             remote(config, 'rm -f ' + path)
-        # Refresh only the thin host entry point; do not redeploy the container.
+        # Refresh only the thin host entry point; do not redeploy the gateway.
         remote(config, 'sudo tee /usr/local/bin/gatewayctl >/dev/null && sudo chmod 755 /usr/local/bin/gatewayctl',
                (ROOT / 'gatewayctl.sh').read_bytes())
         return 0

@@ -1,6 +1,6 @@
 # Mihomo 流量记账
 
-v0.8 默认在镜像内独立运行采集进程，每秒读取一次 `/connections`，计算累计值的差分，按归因合并非零增量；每 5 秒将秒明细和对应检查点在同一个 SQLite 事务中提交。无需在 host 安装采集工具、引入新服务或增加 pass 条目。停止统计不会停止 Clash 或 VPN。
+默认在网关安装内独立运行采集进程，每秒读取一次 `/connections`，计算累计值的差分，按归因合并非零增量；每 5 秒将秒明细和对应检查点在同一个 SQLite 事务中提交。采集进程随网关监督进程启动，不需要额外服务或 pass 条目。停止统计不会停止 Clash 或 VPN。
 
 SSH 登录网关后使用：
 
@@ -43,7 +43,7 @@ gatewayctl stop-usage
 
 ## 持久化与边界
 
-仅四张表：`attribution`、`samples`、`usage`、`checkpoints`。数据位于容器 `/data/usage.sqlite3`，即目标 `/opt/home-gateway/data/usage.sqlite3`；使用 WAL 和 FULL 同步，每 5 秒批量提交。原始 JSON 不落盘，零增量不写明细，节点/域名字符串只存一份。分钟、小时和业务分类在查询时计算，不维护第二套汇总账。
+仅四张表：`attribution`、`samples`、`usage`、`checkpoints`。数据位于目标 `/opt/home-gateway/data/usage.sqlite3`；使用 WAL 和 FULL 同步，每 5 秒批量提交。原始 JSON 不落盘，零增量不写明细，节点/域名字符串只存一份。分钟、小时和业务分类在查询时计算，不维护第二套汇总账。
 
 默认保留 48 小时，每分钟小批清理过期数据；长时间停机后的历史清理逐步完成。数据库本体预算默认 1 GiB，WAL 另有少量开销。删除空间优先复用，不周期执行全库压缩。磁盘余量不足 64 MiB、数据库达到容量上限、损坏或事务写入失败时采集进程退出，最多尝试启动三次，耗尽后用 `retry-usage` 手动恢复；不删库重建。HTTP 故障只做退避探测，最多每 30 秒一次，不会重连 VPN 或代理。
 

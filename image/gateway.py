@@ -2,6 +2,7 @@ import json
 import os
 import pathlib
 import signal
+import sys
 import time
 import yaml
 from network import DATA, apply_base, ensure_proxy_routing, proxy_off, proxy_on, read_policy, run, save_json
@@ -69,7 +70,8 @@ if config['vpn'].get('enabled', True):
                                 retry_max_delay=vpn.get('retry_max_delay_seconds', 60),
                                 stable_reset_seconds=vpn.get('stable_reset_seconds', 600)))
 if config['clash'].get('enabled', True) and config.get('usage', {}).get('enabled', True):
-    components.append(Component('usage', ['python3', '/app/usage_collect.py'], 3))
+    components.append(Component('usage', [sys.executable,
+                                          str(pathlib.Path(__file__).with_name('usage_collect.py'))], 3))
 
 last_network_state = None
 last_routing_check = 0

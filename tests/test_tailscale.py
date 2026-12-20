@@ -79,7 +79,8 @@ class TailscaleHostTests(unittest.TestCase):
     def test_existing_unmanaged_installation_is_not_reconfigured(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(host, 'RECEIPT', pathlib.Path(directory) / 'receipt'), \
                 patch.object(host.os, 'geteuid', return_value=0), \
-                patch.object(host.pathlib.Path, 'read_text', return_value='ID=ubuntu\nVERSION_ID="24.04"\n'), \
+                patch.object(host.pathlib.Path, 'read_text',
+                             return_value='ID=ubuntu\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n'), \
                 patch.object(host.shutil, 'which', return_value='/usr/bin/tailscale'), \
                 patch.object(host, 'run', return_value='x86_64') as run:
             with self.assertRaisesRegex(ValueError, 'not managed'):
@@ -96,7 +97,8 @@ class TailscaleHostTests(unittest.TestCase):
             read = pathlib.Path.read_text
 
             def contents(path, *args, **kwargs):
-                return 'ID=ubuntu\nVERSION_ID="24.04"\n' if str(path) == '/etc/os-release' else read(path, *args, **kwargs)
+                return ('ID=ubuntu\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n'
+                        if str(path) == '/etc/os-release' else read(path, *args, **kwargs))
 
             def execute(args, **kwargs):
                 return 'x86_64' if args == ['uname', '-m'] else '1.102.5'

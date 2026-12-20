@@ -80,7 +80,7 @@ class Controller:
 
 def main():
     os.umask(0o077)
-    # Use the shared data volume so another container cannot write the same ledger.
+    # Use the shared data directory so another process cannot write the same ledger.
     # The empty file can persist; the kernel releases the lock on any process exit.
     lock = (DATA / 'usage.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -1,4 +1,4 @@
-"""Root-side transaction: build/validate first, then replace code and configuration."""
+"""Root-side transaction: stage native gateway code/configuration, validate, then switch."""
 import argparse
 import base64
 import datetime
@@ -14,7 +14,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import uuid
 import yaml
 
 PROJECT = pathlib.Path('/opt/home-gateway')
@@ -33,26 +32,26 @@ def run(command, **kwargs):
 
 
 def write(path, body, mode=0o600):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.parent.chmod(0o700)
     path.write_bytes(body)
     path.chmod(mode)
+
+
+def private_tree(path):
+    path = pathlib.Path(path)
+    if not path.exists():
+        return
+    for root, directories, files in os.walk(path):
+        os.chmod(root, 0o700)
+        for name in files:
+            os.chmod(os.path.join(root, name), 0o600)
 
 
 def write_vpn_secrets(stage, bundle):
     for key, name in (('vpn_password', 'vpn-password'), ('vpn_token', 'vpn-token')):
         if key in bundle:
             write(stage / 'config/secrets' / name, (bundle[key] + '\n').encode())
-
-
-def image_recipe(project):
-    digest = hashlib.sha256()
-    digest.update(json.loads((project / 'versions.json').read_text())['base_image'].encode())
-    paths = list((project / 'image').glob('*.py')) + list((project / 'image/licenses').glob('*'))
-    paths += [project / 'image' / name for name in ('Dockerfile', '.dockerignore', 'mihomo')]
-    for path in sorted(paths):
-        digest.update(path.relative_to(project).as_posix().encode() + b'\0' + path.read_bytes())
-    return digest.hexdigest()
 
 
 def safe_extract(archive, target):
@@ -79,8 +78,29 @@ def install_ui(archive, destination):
     (destination / 'config.js').write_text("window.__METACUBEXD_CONFIG__ = {defaultBackendURL: window.location.origin, githubToken: ''};\n")
 
 
+def download_subscription(stage, config, candidate_data):
+    cache = candidate_data / 'subscription/current.yaml'
+    if cache.is_file():
+        return cache
+    cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    environment = {**os.environ, 'HOME_GATEWAY_DATA': str(candidate_data),
+                   'HOME_GATEWAY_CONFIG': str(stage / 'config/gateway.yaml')}
+    code = (
+        'import importlib, pathlib, sys\n'
+        'stage, image, destination = sys.argv[1:4]\n'
+        'sys.path[:0] = [stage, image]\n'
+        'module = importlib.import_module("update-subscription")\n'
+        'config = module.load_config()\n'
+        'pathlib.Path(destination).write_bytes(module.download(config["subscription"]))\n'
+    )
+    run([sys.executable, '-c', code, str(stage), str(stage / 'image'), str(cache)],
+        env=environment, timeout=180)
+    return cache
+
+
 def main():
     global PHASE
+    os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument('--source', required=True)
     parser.add_argument('--validate-only', action='store_true')
@@ -94,16 +114,34 @@ def main():
         from ssh_access import target_access, snapshot_access, write_access, restore_access
         ssh_target = target_access(bundle['ssh_access']) if bundle.get('ssh_access') else None
         versions = json.loads((stage / 'versions.json').read_text())
-        previous = json.loads((PROJECT / 'data/deployment.json').read_text()) if (PROJECT / 'data/deployment.json').exists() else {}
-        if bundle['image'] != versions['image'] or bundle['version'] != versions['version']:
+        if bundle['version'] != versions['version']:
             raise ValueError('Deployment version mismatch')
         if hashlib.sha256((stage / 'image/mihomo').read_bytes()).hexdigest() != versions['mihomo']['binary_sha256']:
             raise ValueError('Mihomo checksum mismatch')
         if hashlib.sha256((stage / 'artifacts/dashboard.tgz').read_bytes()).hexdigest() != versions['dashboard']['sha256']:
             raise ValueError('Dashboard checksum mismatch')
+        for name in ('mihomo', 'vpn-hook.py', 'diagnostics.py'):
+            (stage / 'image' / name).chmod(0o755)
         config = bundle['runtime']
         write(stage / 'config/gateway.yaml', yaml.safe_dump(config, allow_unicode=True, sort_keys=False).encode())
         write_vpn_secrets(stage, bundle)
+        policy = config.get('policy')
+        policy_enabled = isinstance(policy, dict) and policy.get('enabled', False)
+        if bundle.get('policy_bundle') is not None:
+            if not policy_enabled:
+                raise ValueError('Policy bundle provided but policy is disabled')
+            if not isinstance(bundle['policy_bundle'], str):
+                raise ValueError('Invalid policy bundle')
+            archive = stage / '.policy.tar.gz'
+            archive.write_bytes(base64.b64decode(bundle['policy_bundle'], validate=True))
+            destination = stage / 'config/policy'
+            destination.mkdir(parents=True, exist_ok=True, mode=0o700)
+            safe_extract(archive, destination)
+            archive.unlink(missing_ok=True)
+            private_tree(destination)
+        elif policy_enabled and (PROJECT / 'config/policy').is_dir():
+            shutil.copytree(PROJECT / 'config/policy', stage / 'config/policy')
+        private_tree(stage / 'config')
         data = PROJECT / 'data'
         data.mkdir(mode=0o700, exist_ok=True)
         restored = []
@@ -122,57 +160,43 @@ def main():
                         write(stage / 'restore' / entry.name, archive.extractfile(entry).read())
                         restored.append(entry.name)
             candidate_data = stage / 'restore/data'
-        if not (candidate_data / 'subscription/current.yaml').is_file():
-            sys.path.insert(0, str(stage))
-            sys.path.insert(0, str(stage / 'image'))
-            os.environ['HOME_GATEWAY_DATA'] = str(candidate_data)
-            module = importlib.import_module('update-subscription')
-            write(candidate_data / 'subscription/current.yaml', module.download(config['subscription']))
+        if config.get('subscription', {}).get('enabled', False):
+            cache = download_subscription(stage, config, candidate_data)
+            subscription = yaml.safe_load(cache.read_bytes())
+        else:
+            subscription = None
         os.environ['HOME_GATEWAY_DATA'] = str(candidate_data)
+        os.environ['HOME_GATEWAY_CONFIG'] = str(stage / 'config/gateway.yaml')
         sys.path.insert(0, str(stage / 'image'))
         render = importlib.import_module('configuration').render_mihomo
-        generated = render(config, yaml.safe_load((candidate_data / 'subscription/current.yaml').read_bytes()))
+        generated = render(config, subscription)
         write(stage / 'validation.yaml', yaml.safe_dump(generated, allow_unicode=True, sort_keys=False).encode())
-        PHASE = 'build'
-        recipe = image_recipe(stage)
-        build_record = data / 'builds' / (recipe + '.json')
-        candidate_image = None
-        if build_record.exists() and not bundle.get('rebuild'):
-            record = json.loads(build_record.read_text())
-            try:
-                candidate_image = run(['docker', 'image', 'inspect', record['image_id'], '--format', '{{.Id}}']).decode().strip()
-            except RuntimeError:
-                pass
-        if previous.get('image') == bundle['image'] and not bundle.get('rebuild'):
-            try:
-                image_id = run(['docker', 'image', 'inspect', previous['image_id'], '--format', '{{.Id}}']).decode().strip()
-                if image_id == previous['image_id'] and recipe == image_recipe(PROJECT):
-                    candidate_image = image_id
-            except (OSError, ValueError, KeyError, RuntimeError):
-                pass
-        if candidate_image is None:
-            candidate_image = 'home-gateway:build-' + uuid.uuid4().hex
-            run(['docker', 'build', '--network=host', '--build-arg', 'BASE_IMAGE=' + versions['base_image'],
-                 '-t', candidate_image, str(stage / 'image')], timeout=300)
-        candidate_id = run(['docker', 'image', 'inspect', candidate_image, '--format', '{{.Id}}']).decode().strip()
         PHASE = 'validate'
         if ssh_target:
             write(stage / 'authorized_keys', ssh_target['body'])
             checked = run(['ssh-keygen', '-lf', str(stage / 'authorized_keys')])
             if len(checked.splitlines()) != ssh_target['count']:
                 raise ValueError('SSH public-key validation failed')
-        run(['docker', 'run', '--rm', '--network=none', '--entrypoint', 'mihomo',
-             '-v', str(candidate_data) + ':/data:ro', '-v', str(stage / 'validation.yaml') + ':/validate.yaml:ro',
-             candidate_image, '-t', '-d', '/data/mihomo', '-f', '/validate.yaml'])
-        run(['docker', 'run', '--rm', '--network=none', '--entrypoint', 'python3',
-             '-v', str(stage / 'config') + ':/config:ro', candidate_image, '-c',
-             'from runtime import CONFIG,load_config;from vpn_auth import openconnect_command;from usage import Ledger;'
-             'v=load_config().get("vpn",{});'
-             'openconnect_command(v,CONFIG.parent) if v.get("enabled",True) else None'])
-        write(build_record, json.dumps({'recipe': recipe, 'image_id': candidate_id}).encode())
+        (candidate_data / 'mihomo').mkdir(parents=True, exist_ok=True)
+        run([str(stage / 'image/mihomo'), '-t', '-d', str(candidate_data / 'mihomo'),
+             '-f', str(stage / 'validation.yaml')], timeout=60)
+        validation_code = (
+            'import sys\n'
+            'sys.path.insert(0, sys.argv[1])\n'
+            'from runtime import CONFIG, load_config\n'
+            'from vpn_auth import openconnect_command\n'
+            'from usage import Ledger\n'
+            'value = load_config()\n'
+            'vpn = value.get("vpn", {})\n'
+            'openconnect_command(vpn, CONFIG.parent) if vpn.get("enabled", True) else None\n'
+        )
+        validation_environment = {**os.environ, 'HOME_GATEWAY_DATA': str(candidate_data),
+                                  'HOME_GATEWAY_CONFIG': str(stage / 'config/gateway.yaml')}
+        run([sys.executable, '-c', validation_code, str(stage / 'image')], env=validation_environment)
         install_ui(stage / 'artifacts/dashboard.tgz', stage / 'ui')
         if args.validate_only:
-            print(json.dumps({'state': 'validated', 'version': versions['version'], 'running_gateway_unchanged': True}))
+            print(json.dumps({'state': 'validated', 'version': versions['version'],
+                              'running_gateway_unchanged': True}))
             return
         backup = data / 'backups' / ('deploy-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
         backup.mkdir(parents=True, mode=0o700)
@@ -181,7 +205,7 @@ def main():
         if ssh_before and ssh_before['body'] is not None:
             write(backup / 'ssh/authorized_keys', ssh_before['body'])
         files = [p for p in stage.iterdir() if p.is_file() and p.suffix in ('.py', '.sh')]
-        files += [stage / 'compose.yaml', stage / 'versions.json']
+        files.append(stage / 'versions.json')
         for directory in ('image', 'config'):
             if (PROJECT / directory).exists():
                 shutil.copytree(PROJECT / directory, backup / directory)
@@ -189,21 +213,13 @@ def main():
             original = PROJECT / path.name
             if original.exists():
                 shutil.copy2(original, backup / path.name)
-        if (PROJECT / '.env').exists():
-            shutil.copy2(PROJECT / '.env', backup / '.env')
-            if previous.get('image_id'):
-                rollback_image = 'home-gateway:rollback-' + backup.name.removeprefix('deploy-')
-                run(['docker', 'tag', previous['image_id'], rollback_image])
-                lines = (backup / '.env').read_text().splitlines()
-                lines = ['GATEWAY_IMAGE=' + rollback_image if line.startswith('GATEWAY_IMAGE=') else line for line in lines]
-                write(backup / '.env', ('\n'.join(lines) + '\n').encode())
         ui = data / 'mihomo/ui'
         if ui.exists():
             shutil.copytree(ui, backup / 'ui')
         for name in restored:
             if (PROJECT / name).exists():
                 target = backup / 'runtime-data' / name
-                target.parent.mkdir(parents=True, exist_ok=True)
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 shutil.copy2(PROJECT / name, target)
         PHASE = 'apply'
         subprocess.run(['systemctl', 'stop', 'home-gateway'], capture_output=True, timeout=45)
@@ -215,11 +231,8 @@ def main():
                 if target.exists():
                     shutil.rmtree(target)
                 shutil.copytree(stage / directory, target)
-            # Boot uses a deployment-specific tag; a later preflight cannot change it.
-            runtime_image = 'home-gateway:deployed-' + uuid.uuid4().hex
-            run(['docker', 'tag', candidate_id, runtime_image])
-            run(['docker', 'tag', candidate_id, bundle['image']])
-            write(PROJECT / '.env', ('GATEWAY_IMAGE=' + runtime_image + '\nGATEWAY_BASE_IMAGE=' + versions['base_image'] + '\n').encode())
+            for legacy in ('compose.yaml', '.env'):
+                (PROJECT / legacy).unlink(missing_ok=True)
             if ui.exists():
                 shutil.rmtree(ui)
             shutil.copytree(stage / 'ui', ui)
@@ -250,6 +263,7 @@ def main():
                 sys.path.insert(0, str(PROJECT))
                 updater = importlib.import_module('update-subscription')
                 updater.restore_selections(config, selected)
+                sys.path.remove(str(PROJECT))
             if ssh_target:
                 ssh_applied = True
                 write_access(ssh_target, ssh_target['body'])
@@ -270,10 +284,6 @@ def main():
                     shutil.rmtree(target)
                 if (backup / directory).exists():
                     shutil.copytree(backup / directory, target)
-            if (backup / '.env').exists():
-                shutil.copy2(backup / '.env', PROJECT / '.env')
-            else:
-                (PROJECT / '.env').unlink(missing_ok=True)
             if ui.exists():
                 shutil.rmtree(ui)
             if (backup / 'ui').exists():
@@ -297,9 +307,8 @@ def main():
                 saved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 shutil.copy2(old, saved)
                 old.unlink()
-        receipt = {'state': 'success', 'version': versions['version'], 'image': bundle['image'],
-                   'image_id': candidate_id, 'runtime_image': runtime_image,
-                   'backup': str(backup), 'updated_at': datetime.datetime.now().astimezone().isoformat()}
+        receipt = {'state': 'success', 'version': versions['version'], 'backup': str(backup),
+                   'updated_at': datetime.datetime.now().astimezone().isoformat()}
         if ssh_target:
             receipt['ssh_authorized_keys'] = ssh_target['count']
         write(data / 'deployment.json', (json.dumps(receipt, indent=2) + '\n').encode())

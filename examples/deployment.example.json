@@ -19,6 +19,7 @@
     "subscription_url": "home-gateway/subscription-url",
     "controller": "home-gateway/controller"
   },
+  "policy_bundle": "~/.local/state/home-gateway/policy",
   "runtime": {
     "network": {
       "tailscale_exit": false,
@@ -61,6 +62,15 @@
       "fallback_filters": {
         "AI": "US|美国",
         "Main": "HK|香港"
+      }
+    },
+    "policy": {
+      "enabled": true,
+      "file": "policy/gateway-policy.yaml",
+      "roles": {
+        "internal-egress": "DIRECT",
+        "ai-egress": "AI",
+        "general-egress": "Main"
       }
     }
   },

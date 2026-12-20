@@ -4,6 +4,8 @@ cd /opt/home-gateway
 chmod 0700 data
 chmod 0700 config config/secrets
 install -m 0755 gatewayctl.sh /usr/local/bin/gatewayctl
+chmod 0755 image/mihomo image/vpn-hook.py image/diagnostics.py
+ln -sfn /opt/home-gateway/image/mihomo /usr/local/bin/mihomo
 # The appliance owns its policy rules. networkd otherwise removes them when
 # package updates restart it, while the proxy and VPN continue running.
 install -d -m 0755 /etc/systemd/networkd.conf.d
@@ -30,15 +32,17 @@ EOF
 cat >/etc/systemd/system/home-gateway.service <<'EOF'
 [Unit]
 Description=Home gateway proxy and VPN appliance
-After=docker.service home-gateway-base.service
-Requires=docker.service home-gateway-base.service
+After=network-online.target home-gateway-base.service
+Requires=home-gateway-base.service
 StartLimitIntervalSec=infinity
 StartLimitBurst=3
 [Service]
 Type=simple
 WorkingDirectory=/opt/home-gateway
-ExecStart=/usr/bin/docker compose up --no-build --pull never --abort-on-container-exit --exit-code-from gateway
-ExecStop=/usr/bin/docker compose down --timeout 25
+Environment=HOME_GATEWAY_DATA=/opt/home-gateway/data
+Environment=HOME_GATEWAY_CONFIG=/opt/home-gateway/config/gateway.yaml
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/home-gateway/image/gateway.py
 ExecStopPost=-/usr/sbin/nft delete table inet home_gateway_proxy
 Restart=on-failure
 RestartSec=5
@@ -79,7 +83,7 @@ RestartSec=15
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-if python3 -c 'import yaml; c=yaml.safe_load(open("config/gateway.yaml")); raise SystemExit(0 if c["network"].get("tailscale_exit",False) else 1)'; then
+if /usr/bin/python3 -c 'import yaml; c=yaml.safe_load(open("config/gateway.yaml")); raise SystemExit(0 if c["network"].get("tailscale_exit",False) else 1)'; then
     # A first install has a unit file but no loaded unit state to reset yet.
     systemctl reset-failed home-gateway-tailscale-policy 2>/dev/null || true
     systemctl enable home-gateway-tailscale-policy
@@ -87,5 +91,5 @@ if python3 -c 'import yaml; c=yaml.safe_load(open("config/gateway.yaml")); raise
 else
     systemctl disable --now home-gateway-tailscale-policy
 fi
-# Enable at boot, but start only after the image has been built and validated.
+# Enable at boot, but start only after the release has been staged and validated.
 systemctl enable home-gateway

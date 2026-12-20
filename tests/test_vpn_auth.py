@@ -33,7 +33,7 @@ class VpnAuthTests(unittest.TestCase):
             bundle = deploy.materialize(config)
         self.assertEqual(bundle['vpn_password'], values['password'])
         self.assertEqual(bundle['vpn_token'], 'base32:' + SEED)
-        self.assertEqual(bundle['runtime']['vpn']['token_file'], '/config/secrets/vpn-token')
+        self.assertEqual(bundle['runtime']['vpn']['token_file'], 'secrets/vpn-token')
         self.assertNotIn(SEED, json.dumps(bundle['runtime']))
         self.assertNotIn('PASSWORD-VALUE', json.dumps(bundle['runtime']))
         self.assertEqual(config, original)

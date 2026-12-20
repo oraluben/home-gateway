@@ -15,6 +15,13 @@ choices = updater.selections(config)
 names = ['config/gateway.yaml', 'config/secrets/vpn-password', 'config/secrets/vpn-token', 'versions.json',
          'data/subscription/current.yaml', 'data/subscription/previous.yaml']
 names += ['data/mihomo/' + name for name in ('geoip.dat', 'geosite.dat', 'Country.mmdb', 'ASN.mmdb')]
+policy = PROJECT / 'config/policy'
+if policy.is_dir():
+    for path in sorted(policy.rglob('*')):
+        if path.is_symlink():
+            raise RuntimeError('Policy state must not contain symlinks')
+        if path.is_file():
+            names.append(path.relative_to(PROJECT).as_posix())
 stream = io.BytesIO()
 with tarfile.open(fileobj=stream, mode='w:gz') as archive:
     for name in names:

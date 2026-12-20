@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -107,9 +108,9 @@ def refresh(config):
     generated['mode'] = mode
     candidate = DATA / 'mihomo/validate-subscription.yaml'
     write(candidate, yaml.safe_dump(generated, allow_unicode=True, sort_keys=False).encode())
+    mihomo = shutil.which('mihomo') or '/usr/local/bin/mihomo'
     try:
-        validation = subprocess.run(['docker', 'exec', 'home-gateway', 'mihomo', '-t',
-                                     '-d', '/data/mihomo', '-f', '/data/mihomo/validate-subscription.yaml'],
+        validation = subprocess.run([mihomo, '-t', '-d', str(DATA / 'mihomo'), '-f', str(candidate)],
                                     capture_output=True, text=True, timeout=20)
         if validation.returncode:
             raise ValueError('Mihomo rejected the downloaded subscription')
@@ -122,7 +123,7 @@ def refresh(config):
         try:
             write(cache, body)
             write(runtime, yaml.safe_dump(generated, allow_unicode=True, sort_keys=False).encode())
-            api(config, '/configs?force=true', 'PUT', {'path': '/data/mihomo/generated.yaml'})
+            api(config, '/configs?force=true', 'PUT', {'path': str(runtime)})
             selected = restore_selections(config, previous)
             if original_cache:
                 write(directory / 'previous.yaml', original_cache)
@@ -133,7 +134,7 @@ def refresh(config):
                 write(cache, original_cache)
             write(runtime, original_runtime)
             try:
-                api(config, '/configs?force=true', 'PUT', {'path': '/data/mihomo/generated.yaml'})
+                api(config, '/configs?force=true', 'PUT', {'path': str(runtime)})
                 restore_selections(config, previous)
             except Exception:
                 raise RuntimeError('Subscription update failed and the old configuration could not be reloaded') from None
@@ -141,8 +142,8 @@ def refresh(config):
     else:
         selected = previous
     return {'state': 'success', 'changed': changed, 'sha256': hashlib.sha256(body).hexdigest(),
-            'nodes': len(subscription.get('proxies', [])), 'groups': len(subscription['proxy-groups']),
-            'rules': len(subscription['rules']), 'selected': selected}
+            'nodes': len(subscription.get('proxies', [])), 'groups': len(subscription.get('proxy-groups', [])),
+            'rules': len(subscription.get('rules', [])), 'selected': selected}
 
 
 def main():

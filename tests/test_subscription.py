@@ -114,6 +114,20 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(self.reloads, 0)
         self.assertEqual(self.cache.read_bytes(), b'previous-cache')
 
+    def test_validation_uses_the_local_mihomo_binary(self):
+        body = yaml.safe_dump(self.subscription).encode()
+        with patch.object(updater, 'DATA', self.directory), patch.object(updater, 'download', return_value=body), \
+                patch.object(updater, 'api', side_effect=self.api), \
+                patch.object(updater.shutil, 'which', return_value='/opt/test/mihomo'), \
+                patch.object(updater.subprocess, 'run') as validation:
+            validation.return_value.returncode = 0
+            updater.refresh(self.config)
+        command = validation.call_args.args[0]
+        self.assertEqual(command[0], '/opt/test/mihomo')
+        self.assertNotIn('docker', command)
+        self.assertEqual(command[command.index('-d') + 1], str(self.directory / 'mihomo'))
+        self.assertTrue(command[command.index('-f') + 1].endswith('validate-subscription.yaml'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -75,7 +75,7 @@ def status():
     route_path = DATA / 'tailscale-policy-status.json'
     route_age = round(time.time() - route_path.stat().st_mtime, 1) if remote_exit and route_path.exists() else None
     # Subscription URLs, configuration, passwords and controller keys are never returned.
-    return {'version': receipt.get('version'), 'container': 'running',
+    return {'version': receipt.get('version'), 'runtime': 'native',
             'addresses': json.loads(addresses.stdout) if addresses.returncode == 0 else [],
             'controller': controller, 'status_age_seconds': age,
             'supervisor_status_fresh': age is not None and -5 <= age < 10,

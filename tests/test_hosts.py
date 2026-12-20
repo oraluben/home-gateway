@@ -32,28 +32,42 @@ class HostTests(unittest.TestCase):
         self.assertNotIn('net/ipv6/conf/all/forwarding', host.sysctls('enp1s0'))
         self.assertNotIn('net/ipv6/conf/enp1s0/accept_ra', host.sysctls('enp1s0', True, True))
 
-    def fixtures(self, overrides=None, command_overrides=None):
-        files = {'/etc/os-release': 'ID=ubuntu\nVERSION_ID="24.04"\n', '/proc/1/comm': 'systemd\n',
-                 '/proc/sys/kernel/osrelease': '6.8.0-generic', str(host.DAEMON): json.dumps(host.docker_settings({})),
-                 str(host.SYSCTL): host.sysctl_text('enp1s0')}
+    def fixtures(self, overrides=None, command_overrides=None, which_missing=(), which_present=()):
+        files = {
+            '/etc/os-release': 'ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=resolute\n',
+            '/proc/1/comm': 'systemd\n',
+            '/proc/sys/kernel/osrelease': '7.0.0-generic',
+            str(host.SYSCTL): host.sysctl_text('enp1s0'),
+            '/usr/share/vpnc-scripts/vpnc-script': 'script',
+            '/etc/ssl/certs/ca-certificates.crt': 'ca',
+        }
         files.update({'/proc/sys/' + key: value for key, value in host.sysctls('enp1s0').items()})
         files.update(overrides or {})
-        commands = {('uname', '-m'): (0, 'x86_64'),
-                    ('ip', '-j', '-4', 'address', 'show', 'dev', 'enp1s0'): (0, json.dumps([{
-                        'addr_info': [{'local': '192.168.50.201', 'prefixlen': 24, 'valid_life_time': 4294967295}]}])),
-                    ('ip', '-j', '-4', 'route', 'show', 'default'): (0, json.dumps([{
-                        'dev': 'enp1s0', 'gateway': '192.168.50.1'}])),
-                    ('nft', '-j', 'list', 'tables'): (0, '{"nftables": []}'),
-                    ('systemctl', 'is-active', '--quiet', 'systemd-resolved'): (0, '')}
+        commands = {
+            ('uname', '-m'): (0, 'x86_64'),
+            ('ip', '-j', '-4', 'address', 'show', 'dev', 'enp1s0'): (0, json.dumps([{
+                'addr_info': [{'local': '192.168.50.201', 'prefixlen': 24, 'valid_life_time': 4294967295}]}])),
+            ('ip', '-j', '-4', 'route', 'show', 'default'): (0, json.dumps([{
+                'dev': 'enp1s0', 'gateway': '192.168.50.1'}])),
+            ('nft', '-j', 'list', 'tables'): (0, '{"nftables": []}'),
+            ('systemctl', 'is-active', '--quiet', 'systemd-resolved'): (0, ''),
+        }
         commands.update(command_overrides or {})
 
         def execute(args, *_, **__):
             status, stdout = commands.get(tuple(args), (1, '') if args[0] == 'systemctl' else (0, ''))
             return types.SimpleNamespace(returncode=status, stdout=stdout)
 
+        def which(name):
+            if name in which_missing:
+                return None
+            if name == 'docker' and name not in which_present:
+                return None
+            return '/usr/bin/' + name
+
         return (patch.object(host, 'read', side_effect=lambda path, default='': files.get(str(path), default)),
                 patch.object(host, 'command', side_effect=execute),
-                patch.object(host.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name),
+                patch.object(host.shutil, 'which', side_effect=which),
                 patch.object(host.pathlib.Path, 'exists', autospec=True,
                              side_effect=lambda path: str(path) == '/dev/net/tun' or str(path) in files))
 
@@ -98,8 +112,8 @@ class HostTests(unittest.TestCase):
         ready = {'supported': True, 'ready': True, 'blockers': [], 'changes': []}
         with patch.object(host, 'inspect', side_effect=[initial, ready]), \
                 patch.object(host, 'networkd_ra', return_value={'path': dropin, 'loaded': False}), \
-                patch.object(host, 'read', side_effect=lambda path, default='':
-                             json.dumps(host.docker_settings({})) if path == host.DAEMON else ''), \
+                patch.object(host, 'read', return_value=''), \
+                patch.object(host.pathlib.Path, 'exists', return_value=True), \
                 patch.object(host.shutil, 'which', return_value='/usr/bin/tool'), \
                 patch.object(host, 'command', return_value=types.SimpleNamespace(returncode=0, stdout='')), \
                 patch.object(host, 'run') as execute, patch.object(host, 'write_owned') as write:
@@ -118,9 +132,9 @@ class HostTests(unittest.TestCase):
     def test_rejects_unsupported_system_and_network_conflicts(self):
         cases = [({'/proc/sys/kernel/osrelease': '6.6-microsoft-standard-WSL2'}, {}, 'WSL'),
                  ({'/etc/os-release': 'ID=debian\nVERSION_ID=12'}, {}, 'Ubuntu'),
+                 ({'/etc/os-release': 'ID=ubuntu\nVERSION_ID="22.04"\n'}, {}, 'Ubuntu'),
                  ({'/etc/ufw/ufw.conf': 'ENABLED=yes\n'}, {}, 'UFW'),
-                 ({}, {('docker', 'ps', '-a', '--format', '{{.Names}}'): (0, 'other-app\n')}, 'Other Docker'),
-                 ({}, {('nft', '-j', 'list', 'tables'): (0, '{"nftables":[{"table":{"name":"firewall"}}]}')}, 'Unmanaged'),
+                 ({}, {('nft', '-j', 'list', 'tables'): (0, '{"nftables":[{"table":{"family":"inet","name":"firewall"}}]}')}, 'Unmanaged'),
                  ({}, {('ip', '-j', '-4', 'address', 'show', 'dev', 'enp1s0'): (0, '[]')}, 'static LAN'),
                  ({}, {('ss', '-H', '-lntup'): (0, 'udp UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:(("dnsmasq"))')}, 'DNS service')]
         for files, commands, message in cases:
@@ -130,51 +144,48 @@ class HostTests(unittest.TestCase):
                 self.assertTrue(any(message in item for item in report['blockers']))
 
     def test_conflicting_host_is_not_modified(self):
-        contexts = self.fixtures(command_overrides={('docker', 'ps', '-a', '--format', '{{.Names}}'): (0, 'other-app')})
+        contexts = self.fixtures(overrides={'/etc/ufw/ufw.conf': 'ENABLED=yes\n'})
         with contexts[0], contexts[1], contexts[2], contexts[3], patch.object(host, 'run') as run, \
                 patch.object(host, 'write_owned') as write:
             self.assertTrue(host.apply(INPUT)['blockers'])
             run.assert_not_called()
             write.assert_not_called()
 
-    def test_docker_options_are_preserved_and_conflicting_settings_rejected(self):
-        existing = {'log-driver': 'json-file', 'log-opts': {'max-size': '20m'},
-                    'registry-mirrors': ['https://mirror.example.invalid']}
-        merged = host.docker_settings(existing)
-        self.assertEqual(merged['log-opts'], existing['log-opts'])
-        self.assertEqual(merged['registry-mirrors'], existing['registry-mirrors'])
-        self.assertNotIn('bridge', existing)
-        with self.assertRaises(ValueError):
-            host.docker_settings({'iptables': True})
-
-    def test_first_install_disables_package_firewall_service_before_docker_install(self):
+    def test_first_install_installs_native_gateway_dependencies(self):
         initial = {'supported': True, 'ready': False, 'blockers': [], 'changes': ['install']}
         ready = {'supported': True, 'ready': True, 'blockers': [], 'changes': []}
         with patch.object(host, 'inspect', side_effect=[initial, ready]), \
-                patch.object(host, 'read', return_value='{}'), patch.object(host, 'command',
-                return_value=types.SimpleNamespace(returncode=0, stdout='')), \
-                patch.object(host.shutil, 'which', side_effect=lambda name: None if name in ('docker', 'nft') else '/usr/bin/' + name), \
-                patch.object(host, 'run') as execute, patch.object(host, 'write_owned') as write, \
-                patch.object(host.pathlib.Path, 'chmod'):
+                patch.object(host, 'read', return_value=''), \
+                patch.object(host.pathlib.Path, 'exists', return_value=False), \
+                patch.object(host.shutil, 'which', side_effect=lambda name: None if name in ('nft', 'openconnect') else '/usr/bin/' + name), \
+                patch.object(host, 'command', return_value=types.SimpleNamespace(returncode=0, stdout='')), \
+                patch.object(host, 'run') as execute, patch.object(host, 'write_owned') as write:
             self.assertTrue(host.apply(INPUT)['ready'])
         commands = [call.args[0] for call in execute.call_args_list]
-        disable = commands.index(['systemctl', 'disable', '--now', 'nftables'])
-        install = next(i for i, command in enumerate(commands) if 'docker-ce' in command)
-        self.assertLess(disable, install)
-        daemon = next(call.args[1] for call in write.call_args_list if call.args[0] == host.DAEMON)
-        self.assertEqual(json.loads(daemon)['bridge'], 'none')
+        install = next(command for command in commands if command[0] == 'apt-get' and 'install' in command)
+        for package in ('nftables', 'openconnect', 'vpnc-scripts'):
+            self.assertIn(package, install)
+        self.assertIn(['systemctl', 'disable', '--now', 'nftables'], commands)
         self.assertIn(['sysctl', '-p', str(host.SYSCTL)], commands)
         self.assertFalse(any(command[:2] == ['sysctl', '--system'] for command in commands))
+        self.assertFalse(any(command[0] == 'docker' for command in commands))
 
-    def test_prepare_does_not_restart_a_running_gateway_for_daemon_changes(self):
-        with patch.object(host, 'inspect', return_value={'supported': True, 'ready': False, 'blockers': [], 'changes': ['daemon']}), \
-                patch.object(host, 'read', return_value='{}'), patch.object(host.shutil, 'which', return_value='/usr/bin/docker'), \
-                patch.object(host, 'command', return_value=types.SimpleNamespace(returncode=0, stdout='home-gateway')), \
-                patch.object(host, 'run') as run, patch.object(host, 'write_owned') as write:
-            report = host.apply(INPUT)
-            self.assertTrue(report['blockers'])
-        run.assert_not_called()
-        write.assert_not_called()
+    def test_missing_runtime_dependencies_are_reported_as_changes(self):
+        report = self.check(which_missing=('openconnect',))
+        self.assertFalse(report['ready'])
+        self.assertIn('Install openconnect', report['changes'])
+        report = self.check(which_missing=('curl',))
+        self.assertIn('Install curl and CA certificates', report['changes'])
+
+    def test_docker_workload_firewall_tables_are_allowed_when_docker_is_present(self):
+        tables = {'nftables': [{'table': {'family': 'ip', 'name': 'filter'}},
+                              {'table': {'family': 'ip', 'name': 'nat'}}]}
+        report = self.check(command_overrides={('nft', '-j', 'list', 'tables'): (0, json.dumps(tables))},
+                            which_present=('docker',))
+        self.assertTrue(report['ready'])
+        report = self.check(command_overrides={('nft', '-j', 'list', 'tables'): (0, json.dumps(tables))})
+        self.assertFalse(report['ready'])
+        self.assertTrue(any('Unmanaged firewall' in item for item in report['blockers']))
 
     def test_tailscale_tables_require_a_managed_service_and_safe_hooks(self):
         receipt = json.dumps({'schema': 1, 'firewall': 'nftables', 'version': '1.102.5'})

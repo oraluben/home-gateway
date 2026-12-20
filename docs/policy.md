@@ -6,6 +6,8 @@
 - home-gateway 提供节点订阅、代理分组、TPROXY/NAT、DNS、VPN 和服务监督；
 - 策略源不在网关上运行，也不需要网关读取它的仓库、密码库或模板。
 
+当策略源是 yadm net-policy 时，网关应导出共享规则模块和适合家庭环境的默认策略（例如国内直连、其余使用 `general-egress`）。不要直接复制公司网络 profile 中依赖 hg 内部代理的 `public-deepseek` 特例和全量走代理的默认规则；节点与出口分组仍由 home-gateway 实现。yadm 侧继续保留 Mac 和其他 Linux 的完整 profile，网关只是新增的策略消费方。
+
 ## 策略文件
 
 策略文件是 YAML 映射，放在网关配置目录下，例如 `config/policy/gateway-policy.yaml`。路径相对于网关配置目录。
@@ -65,6 +67,25 @@ policy:
 
 通过 pass 部署时，这些字段位于部署 JSON 的 `runtime.policy` 下。`roles` 的值可以是订阅中的分组、订阅中的代理名，或 `DIRECT` 等内置目标。home-gateway 会为每个角色生成一个 `select` 包装组，并保留订阅中该目标分组自己的节点选择。
 
+策略文件源同时由操作机部署配置中的顶层 `policy_bundle` 指定：
+
+```json
+"policy_bundle": "~/.local/state/home-gateway/policy",
+"runtime": {
+  "policy": {
+    "enabled": true,
+    "file": "policy/gateway-policy.yaml",
+    "roles": {
+      "internal-egress": "DIRECT",
+      "ai-egress": "🤖AI服务",
+      "general-egress": "🚀代理线路"
+    }
+  }
+}
+```
+
+`policy_bundle` 是一个操作机目录，其根目录对应网关的 `config/policy/`。上面的例子要求该目录包含 `gateway-policy.yaml`，规则集路径相对于策略文件解析。部署工具把整个目录打包送到目标并校验；目录中不能有符号链接。操作机上的策略源（如 yadm 导出）只需产出这个目录，不需要进入网关运行时。启用策略时必须提供 `policy_bundle`；关闭策略时不能提供它。
+
 启用策略后：
 
 - 订阅只提供 `proxies`、`proxy-providers` 和 `proxy-groups`；订阅自带的 `rules` 与 `rule-providers` 不再进入运行配置；
@@ -73,6 +94,4 @@ policy:
 - 每个声明的角色必须在 `policy.roles` 中有映射，代理目标必须存在于订阅或内置目标中；
 - 未启用策略时保持原来的订阅规则行为。
 
-策略文件及规则列表由部署步骤安装到网关配置目录。策略源（yadm）负责生成策略文件和资源，网关服务只读取已安装的文件，因此网关运行不依赖策略源工具。
-
-当前分支已经接入策略消费端和校验；把 yadm 导出的策略文件及资源送入网关配置目录的部署步骤尚未接入。
+策略文件及规则列表由部署步骤安装到网关配置目录，并随部署回滚一起恢复。策略源（yadm 或其他导出流程）负责生成策略文件和资源；网关服务只读取已安装的文件，因此网关运行不依赖策略源工具。

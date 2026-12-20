@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-interval=$(python3 - <<'PY'
+interval=$(/usr/bin/python3 - <<'PY'
 import pathlib
 import yaml
 config = yaml.safe_load(pathlib.Path('/opt/home-gateway/config/gateway.yaml').read_text())

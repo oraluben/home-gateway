@@ -97,32 +97,38 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertEqual(diagnostics.main(['logs-vpn', '--lines', '2']), 0)
             self.assertEqual(output.getvalue(), 'second\nthird\n')
 
-    def test_ssh_wrapper_handles_offline_container_and_forwards_running_commands(self):
+    def test_ssh_wrapper_handles_native_commands_and_local_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             commands = {'id': '#!/bin/sh\nprintf "0\\n"\n',
-                        'docker': '#!/bin/sh\nif [ "$1" = inspect ]; then printf "%s\\n" "$FAKE_CONTAINER"; else printf "%s\\n" "$@"; fi\n',
-                        'systemctl': '#!/bin/sh\nprintf "service states\\n"\n',
                         'tailscale': '#!/bin/sh\nprintf "%s\\n" "$@"\n',
                         'journalctl': '#!/bin/sh\nprintf "journal output\\n"\n'}
             for name, body in commands.items():
                 path = root / name
                 path.write_text(body)
                 path.chmod(0o755)
-            environment = {**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH'], 'FAKE_CONTAINER': 'false'}
-            offline = subprocess.run(['sh', str(ROOT / 'gatewayctl.sh'), 'status'], env=environment, capture_output=True, text=True)
-            self.assertEqual(offline.returncode, 1)
-            self.assertIn('container is not running', offline.stderr)
-            self.assertIn('service states', offline.stdout)
+            fake_python = root / 'python'
+            fake_python.write_text('#!/bin/sh\nprintf "python:%s\\n" "$@"\n'
+                                   'printf "DATA=%s\\n" "$HOME_GATEWAY_DATA"\n'
+                                   'printf "CONFIG=%s\\n" "$HOME_GATEWAY_CONFIG"\n')
+            fake_python.chmod(0o755)
+            installation = root / 'opt'
+            environment = {**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH'],
+                           'HOME_GATEWAY_ROOT': str(installation), 'HOME_GATEWAY_PYTHON': str(fake_python)}
             for action, expected in [('tailscale-status', 'status'), ('tailscale-netcheck', 'netcheck')]:
                 result = subprocess.run(['sh', str(ROOT / 'gatewayctl.sh'), action, '--json'],
                                         env=environment, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(result.stdout.splitlines(), [expected, '--json'])
-            environment['FAKE_CONTAINER'] = 'true'
-            online = subprocess.run(['sh', str(ROOT / 'gatewayctl.sh'), 'status', '--json'], env=environment, capture_output=True, text=True)
-            self.assertEqual(online.returncode, 0)
-            self.assertEqual(online.stdout.splitlines(), ['exec', 'home-gateway', 'gatewayctl', 'status', '--json'])
+            status = subprocess.run(['sh', str(ROOT / 'gatewayctl.sh'), 'status', '--json'],
+                                    env=environment, capture_output=True, text=True)
+            self.assertEqual(status.returncode, 0)
+            self.assertEqual(status.stdout.splitlines(), [
+                'python:' + str(installation / 'image/diagnostics.py'),
+                'python:status', 'python:--json',
+                'DATA=' + str(installation / 'data'),
+                'CONFIG=' + str(installation / 'config/gateway.yaml'),
+            ])
             logs = subprocess.run(['sh', str(ROOT / 'gatewayctl.sh'), 'logs-system'], env=environment, capture_output=True, text=True)
             self.assertEqual(logs.stdout, 'journal output\n')
 

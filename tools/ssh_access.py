@@ -1,4 +1,4 @@
-"""Operator-provided public keys; SSH access belongs to the target, not the image."""
+"""Operator-provided public keys; SSH access belongs to the target, not the gateway config."""
 import base64
 import os
 import pathlib

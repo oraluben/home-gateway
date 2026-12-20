@@ -1,4 +1,4 @@
-"""Optional management service on the gateway host, outside its container."""
+"""Optional management service on the native gateway host."""
 import json
 import os
 import pathlib
@@ -42,14 +42,22 @@ def download(url, path):
     path.chmod(0o644)
 
 
+def workload_firewall_tables():
+    if not shutil.which('docker'):
+        return set()
+    return {('ip', 'filter'), ('ip', 'nat'), ('ip6', 'filter'), ('ip6', 'nat')}
+
+
 def install(version):
     if os.geteuid() != 0:
         raise ValueError('Run the host installer as root')
     if not re.fullmatch(r'1\.\d+\.\d+', version):
         raise ValueError('Invalid pinned Tailscale version')
     release = dict(line.split('=', 1) for line in pathlib.Path('/etc/os-release').read_text().splitlines() if '=' in line)
-    if (release.get('ID'), release.get('VERSION_ID', '').strip('"')) != ('ubuntu', '24.04') or run(['uname', '-m']) != 'x86_64':
-        raise ValueError('Supported target: Ubuntu 24.04 amd64')
+    suite = release.get('VERSION_CODENAME', '').strip('"')
+    if (release.get('ID'), release.get('VERSION_ID', '').strip('"')) not in (
+            ('ubuntu', '24.04'), ('ubuntu', '26.04')) or not suite or run(['uname', '-m']) != 'x86_64':
+        raise ValueError('Supported target: Ubuntu 24.04 or 26.04 amd64')
     if shutil.which('tailscale'):
         if not RECEIPT.exists():
             raise ValueError('Existing Tailscale installation is not managed by this project; inspect it manually')
@@ -69,8 +77,8 @@ def install(version):
         run(['tailscale', 'set', '--auto-update=false'])
         return {'installed': True, 'version': version, 'changed': changed}
     tables = json.loads(run(['nft', '-j', 'list', 'tables']))
-    if any((item['table'].get('family'), item['table']['name']) not in (
-            ('inet', 'home_gateway_base'), ('inet', 'home_gateway_proxy'))
+    allowed_tables = {('inet', 'home_gateway_base'), ('inet', 'home_gateway_proxy')} | workload_firewall_tables()
+    if any((item['table'].get('family'), item['table']['name']) not in allowed_tables
            for item in tables.get('nftables', []) if 'table' in item):
         raise ValueError('Unmanaged firewall tables exist; inspect before installing Tailscale')
     # Install from the signed official repository; never execute a remote shell script.
@@ -78,9 +86,9 @@ def install(version):
     run(APT + ['install', '-y', '--no-install-recommends', 'ca-certificates', 'curl'])
     key = pathlib.Path('/usr/share/keyrings/tailscale-archive-keyring.gpg')
     key.parent.mkdir(parents=True, exist_ok=True)
-    download('https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg', key)
+    download('https://pkgs.tailscale.com/stable/ubuntu/' + suite + '.noarmor.gpg', key)
     source = pathlib.Path('/etc/apt/sources.list.d/tailscale.list')
-    body = 'deb [signed-by=' + str(key) + '] https://pkgs.tailscale.com/stable/ubuntu noble main\n'
+    body = 'deb [signed-by=' + str(key) + '] https://pkgs.tailscale.com/stable/ubuntu ' + suite + ' main\n'
     if source.exists() and source.read_text() != body:
         raise ValueError('Existing Tailscale package source differs')
     source.write_text(body)

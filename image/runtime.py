@@ -3,8 +3,8 @@ import os
 import pathlib
 import yaml
 
-DATA = pathlib.Path(os.environ.get('HOME_GATEWAY_DATA', '/data'))
-CONFIG = pathlib.Path(os.environ.get('HOME_GATEWAY_CONFIG', '/config/gateway.yaml'))
+DATA = pathlib.Path(os.environ.get('HOME_GATEWAY_DATA', '/opt/home-gateway/data'))
+CONFIG = pathlib.Path(os.environ.get('HOME_GATEWAY_CONFIG', '/opt/home-gateway/config/gateway.yaml'))
 
 
 def load_config():

@@ -15,12 +15,19 @@ STATE_FILES = {'snapshot.json', 'versions.json', 'config/gateway.yaml', 'config/
 STATE_FILES.update('data/mihomo/' + name for name in ('geoip.dat', 'geosite.dat', 'Country.mmdb', 'ASN.mmdb'))
 
 
+def allowed_state(name):
+    if name in STATE_FILES:
+        return True
+    path = pathlib.PurePosixPath(name)
+    return path.parts[:2] == ('config', 'policy') and len(path.parts) > 2 and '..' not in path.parts
+
+
 def inspect_snapshot(body):
     with tarfile.open(fileobj=io.BytesIO(body), mode='r:gz') as archive:
         entries = archive.getmembers()
         if len({entry.name for entry in entries}) != len(entries):
             raise ValueError('Duplicate snapshot entries')
-        if any(not entry.isfile() or entry.name not in STATE_FILES for entry in entries):
+        if any(not entry.isfile() or not allowed_state(entry.name) for entry in entries):
             raise ValueError('Unexpected snapshot contents')
         names = {entry.name for entry in entries}
         if not {'snapshot.json', 'versions.json', 'config/gateway.yaml', 'data/subscription/current.yaml'} <= names:
@@ -56,7 +63,7 @@ def main():
     temporary = '/tmp/home-gateway-snapshot-' + uuid.uuid4().hex + '.py'
     remote(config, 'umask 077; cat > ' + temporary, (ROOT / 'tools/guest-state.py').read_bytes())
     try:
-        body = remote(config, 'sudo python3 ' + temporary, timeout=90)
+        body = remote(config, 'sudo /usr/bin/python3 ' + temporary, timeout=90)
     finally:
         remote(config, 'rm -f ' + temporary)
     inspect_snapshot(body)

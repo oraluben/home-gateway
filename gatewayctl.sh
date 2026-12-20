@@ -1,5 +1,5 @@
 #!/bin/sh
-# Thin SSH entry point: diagnostic logic lives in the appliance image.
+# Thin SSH entry point: host service controls plus local appliance diagnostics.
 set -eu
 if [ "$(id -u)" -ne 0 ]; then
     exec sudo /usr/local/bin/gatewayctl "$@"
@@ -37,10 +37,8 @@ case "$1" in
         exec systemctl stop home-gateway
         ;;
 esac
-if [ "$(docker inspect --format '{{.State.Running}}' home-gateway 2>/dev/null || true)" != true ]; then
-    echo 'Gateway container is not running. Service state:' >&2
-    systemctl is-active home-gateway home-gateway-dns docker systemd-resolved || true
-    echo 'Use gatewayctl logs-system, then gatewayctl start after resolving the failure.' >&2
-    exit 1
-fi
-exec docker exec home-gateway gatewayctl "$@"
+root="${HOME_GATEWAY_ROOT:-/opt/home-gateway}"
+python="${HOME_GATEWAY_PYTHON:-/usr/bin/python3}"
+export HOME_GATEWAY_DATA="$root/data"
+export HOME_GATEWAY_CONFIG="$root/config/gateway.yaml"
+exec "$python" "$root/image/diagnostics.py" "$@"

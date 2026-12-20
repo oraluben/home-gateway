@@ -1,4 +1,4 @@
-"""Operator-side paths and SSH transport. No operator files enter the image."""
+"""Operator-side paths and SSH transport. No arbitrary operator files enter the target."""
 import json
 import os
 import pathlib

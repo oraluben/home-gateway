@@ -8,11 +8,13 @@ pass 支持多行 JSON。初始化用 `pass insert --multiline home-gateway/depl
 
 私有 Git/yadm 只需跟踪所需的 `.password-store/**/*.gpg` 与 `.gpg-id`，不跟踪明文部署配置或生成的管理缓存。迁移到另一台管理机可以仅带上这些加密文件和相应 SSH/GPG 密钥，无需同步其余 dotfiles。工具尊重 `PASSWORD_STORE_DIR`；默认使用 `~/.password-store`。收件人列表决定谁能解密，加密文件和私人网络信息仍应留在私有仓库。
 
+启用策略模式时，操作机部署配置的 `policy_bundle` 指向由 yadm 导出的策略目录；部署工具把它打包送入目标 `/opt/home-gateway/config/policy`。策略源仍是 yadm，网关运行时不读取 yadm、pass 或 GPG。未启用策略时继续使用订阅自带规则。
+
 成功部署后，工具生成本地 `~/.config/home-gateway/deployment.json`，仅包含地址、SSH/虚拟机参数、接口/控制器地址以及部署 pass 条目的名称。状态、日志、重试等维护动作可用这个缓存，不要求再次解锁 GPG。部署总是重新读取 pass，成功后刷新缓存。Windows 首次使用时自动生成缓存；Linux/WSL 也可运行 `python3 tools/config.py --write-operator ~/.config/home-gateway/deployment.json`。缓存不包含 VPN 服务端/用户名、订阅 URL、密码或 API 密钥，无需手写或提交 Git。
 
 多个网关可以分别保存 pass 条目，用 `--config pass:<条目>` 选择。旧的明文 JSON 文件与 `vpn_profiles_file` 仍兼容，但新部署无需创建它们。Linux SSH 默认读取 `~/.ssh/home-gateway_ed25519` 与 `~/.ssh/home-gateway_known_hosts`；WSL 未配置自身密钥时可复用 Windows 的对应文件。特殊传输路径仍支持显式覆盖，参见 [平台说明](hosts.md)。
 
-部署把最小配置渲染成 `/opt/home-gateway/config/gateway.yaml`，密码放在 `config/secrets/vpn-password`，目录权限为 0700，文件为 0600。容器以只读方式挂载该目录，镜像构建上下文仅允许程序与公开二进制。运行状态写入 `data/`。
+部署把最小配置渲染成 `/opt/home-gateway/config/gateway.yaml`，密码放在 `config/secrets/vpn-password`，目录权限为 0700，文件为 0600。策略文件位于 `config/policy/`。运行状态写入 `data/`。
 
 密码库更新不会主动改动运行中的 VM；重新部署后生效。订阅则由 VM 每日直接刷新，不需要操作机在线。
 
@@ -22,13 +24,13 @@ pass 支持多行 JSON。初始化用 `pass insert --multiline home-gateway/depl
 
 启用后，指定文件与 `connection.PublicKey` 中的管理公钥共同构成目标账号的完整授权列表；部署会替换该账号的 `authorized_keys`，因此增删公钥后重新部署即可生效，管理公钥始终保留。只支持普通公钥行、空行与注释，不支持 `command=` 等授权选项。文件缺失、为空或格式错误时部署失败；不会默默退回旧列表。
 
-公钥通过 SSH 作为部署输入传递，保存在目标账号的 `~/.ssh/authorized_keys`，权限 0600；不进入网关运行配置或 Docker 镜像。预检验证公钥与目标账号，不修改授权。正式部署在网关恢复后原子更新，旧文件保存在部署回滚目录的 `ssh/authorized_keys`；不重启 SSH 或虚拟机。重建所需的授权列表以管理端来源为准，不依赖运行状态备份。SSH 私钥仍留在各自设备。
+公钥通过 SSH 作为部署输入传递，保存在目标账号的 `~/.ssh/authorized_keys`，权限 0600；不进入网关运行配置。预检验证公钥与目标账号，不修改授权。正式部署在网关恢复后原子更新，旧文件保存在部署回滚目录的 `ssh/authorized_keys`；不重启 SSH 或虚拟机。重建所需的授权列表以管理端来源为准，不依赖运行状态备份。SSH 私钥仍留在各自设备。
 
 ### TOTP
 
 在共享 profile 中增加 `token: {"mode": "totp", "encoding": "base32", "credential": "vpn/vpn1-totp"}`。pass 条目保存长期令牌种子；`encoding: base32` 允许原始 Base32 内容，部署会添加 OpenConnect 要求的 `base32:` 前缀。已经带此前缀的内容也兼容；不指定 encoding 时还支持 OpenConnect 的十六进制种子格式。不要保存短期六位验证码。[OpenConnect 令牌文档](https://www.infradead.org/openconnect/token.html)。
 
-需要密码加 TOTP 的 profile 保留 `credential`；仅需令牌时可以省略密码引用。只有选中的 profile 会被解密、渲染。网关使用 `/config/secrets/vpn-token` 与 `--token-secret=@/config/secrets/vpn-token`；密码继续经标准输入传递。种子不出现在进程参数、运行状态或镜像中。部署预检检查文件及格式，不向 VPN 服务端登录。失败仍遵循有限重试设置。
+需要密码加 TOTP 的 profile 保留 `credential`；仅需令牌时可以省略密码引用。只有选中的 profile 会被解密、渲染。网关使用 `config/secrets/vpn-token`（相对配置目录）与 `--token-secret=@.../config/secrets/vpn-token`；密码继续经标准输入传递。种子不出现在进程参数、运行状态或安装包中。部署预检检查文件及格式，不向 VPN 服务端登录。失败仍遵循有限重试设置。
 
 TOTP 文件只读，无需维护计数器；网关必须保持准确的系统时间。切换 profile 时修改部署条目的 `vpn_profile` 后重新部署。当前不支持 HOTP/RSA/PIN 认证流程；HOTP 需要额外的计数器持久化，不能套用只读文件方案。同一令牌在多个设备上的登录限制由服务端决定。
 
@@ -41,7 +43,7 @@ python3 tools/backup.py create
 python3 tools/backup.py verify --file ~/.local/state/home-gateway/backups/gateway-YYYYMMDD-HHMMSS.tar.gz.gpg
 ```
 
-备份默认加密给 password store 的收件人，也可重复传 `--recipient <fingerprint>` 指定。明文只经过进程内存和 SSH，不落在操作机磁盘。归档保存配置现场副本、VPN 密码、已部署的 TOTP 文件、有效订阅、地区数据库和当前节点选择；不保存日志、临时策略或正在写入的数据库。未启用 profile 的令牌仍只在 pass 中。
+备份默认加密给 password store 的收件人，也可重复传 `--recipient <fingerprint>` 指定。明文只经过进程内存和 SSH，不落在操作机磁盘。归档保存配置现场副本、策略文件与规则集、VPN 密码、已部署的 TOTP 文件、有效订阅、地区数据库和当前节点选择；不保存日志、临时状态文件或正在写入的数据库。未启用 profile 的令牌仍只在 pass 中。
 
 备份文件较大，不必提交 Git；复制到独立磁盘或已有备份服务。SSH 私钥和 GPG 私钥需要独立备份，公开源码与 yadm 无法替代它们。
 
@@ -54,20 +56,11 @@ python3 tools/deploy.py --restore /path/to/gateway-backup.tar.gz.gpg --validate-
 python3 tools/deploy.py --restore /path/to/gateway-backup.tar.gz.gpg
 ```
 
-Windows 使用 `./Deploy-Gateway.ps1 -Restore <文件> -ValidateOnly` 预检，去掉 `-ValidateOnly` 应用。恢复仍以当前 pass 配置为准，备份中的配置副本用于核对历史；只应用缓存和节点选择。镜像及配置验证成功后才停止服务，已有部署的代码、配置与 UI 保存在目标的 `data/backups/deploy-*`，恢复检查失败则回退。
+Windows 使用 `./Deploy-Gateway.ps1 -Restore <文件> -ValidateOnly` 预检，去掉 `-ValidateOnly` 应用。恢复仍以当前 pass 配置为准，备份中的配置副本用于核对历史；只应用缓存、地区数据和节点选择，策略文件继续由操作机部署。新代码及配置验证成功后才停止服务，已有部署的代码、配置与 UI 保存在目标的 `data/backups/deploy-*`，恢复检查失败则回退。
 
-全新 Hyper-V VM 先通过 `Prepare-VM.ps1` 与 `Initialize-VM.ps1` 准备；Linux 主机先安装系统并配置静态网络。核验目标的 SSH 主机密钥后更新 known_hosts，两种目标都先执行 `tools/prepare-host.py --apply` 再预检和恢复。基础镜像下载、Docker 软件源和首次构建仍需要网络；可以在维护前保存本机镜像：
+全新 Hyper-V VM 先通过 `Prepare-VM.ps1` 与 `Initialize-VM.ps1` 准备；Linux 主机先安装系统并配置静态网络。核验目标的 SSH 主机密钥后更新 known_hosts，两种目标都先执行 `tools/prepare-host.py --apply` 再预检和恢复。目标首次准备和部署需要网络以安装系统依赖、下载 Mihomo/面板以及获取 VPN 订阅；之后日常运行不依赖操作机。
 
-```sh
-ssh <网关> 'sudo docker save home-gateway:0.5.1 | gzip' > home-gateway-0.5.1.tar.gz
-ssh <网关> 'sudo docker load' < home-gateway-0.5.1.tar.gz
-```
-
-VM VHDX 和镜像归档是独立的恢复材料，不能提交公开 Git。对于当前已经运行的 VM，无需为了目录整齐移动在线磁盘；记录磁盘实际位置，后续重建使用操作机 `~/.local/state/home-gateway/vm`。
-
-配置部署和恢复会复用已部署、镜像 ID 与构建输入都匹配的镜像，避免每次维护都依赖镜像仓库网络。更新系统包时显式增加 `--rebuild`（Windows 为 `-Rebuild`）；组件版本变动需更新 `versions.json`。
-
-预检的镜像使用独立标签，启动配置绑定本次部署的标签。之后的预检或构建不会悄悄改变 VM 下次启动使用的镜像。
+VM VHDX 是独立的恢复材料，不能提交公开 Git。对于当前已经运行的 VM，无需为了目录整齐移动在线磁盘；记录磁盘实际位置，后续重建使用操作机 `~/.local/state/home-gateway/vm`。网关代码和配置由部署事务保存到目标的 `data/backups/deploy-*`，回滚不依赖额外的构建产物。组件版本变动需更新 `versions.json`。
 
 ## 故障检查
 

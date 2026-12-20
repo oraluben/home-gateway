@@ -1,4 +1,4 @@
-"""Inspect or explicitly initialize a dedicated Linux gateway target over SSH."""
+"""Inspect or explicitly initialize a native Linux gateway target over SSH."""
 import argparse
 import json
 import subprocess
@@ -10,7 +10,7 @@ def prepare(config, apply=False):
     path = '/tmp/home-gateway-host-' + uuid.uuid4().hex + '.py'
     remote(config, 'umask 077; cat > ' + path, (ROOT / 'hosts/linux/prepare.py').read_bytes())
     try:
-        result = subprocess.run(ssh_command(config) + ['sudo python3 ' + path + (' --apply' if apply else '')],
+        result = subprocess.run(ssh_command(config) + ['sudo /usr/bin/python3 ' + path + (' --apply' if apply else '')],
                                 input=json.dumps(host_inputs(config)).encode(), capture_output=True, timeout=600)
         try:
             report = json.loads(result.stdout)
@@ -29,7 +29,7 @@ def prepare(config, apply=False):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config')
-    parser.add_argument('--apply', action='store_true', help='Install dependencies and configure the dedicated gateway target')
+    parser.add_argument('--apply', action='store_true', help='Install dependencies and configure the native gateway target')
     args = parser.parse_args()
     report = prepare(deployment(args.config), args.apply)
     print(json.dumps(report, indent=2))

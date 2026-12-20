@@ -1,4 +1,4 @@
-"""Prepare a dedicated Ubuntu target. Standard library only, before Docker/PyYAML."""
+"""Prepare a native Ubuntu gateway host. Standard library only, before PyYAML."""
 import argparse
 import ipaddress
 import json
@@ -9,10 +9,8 @@ import shutil
 import subprocess
 import sys
 
-DAEMON = pathlib.Path('/etc/docker/daemon.json')
 SYSCTL = pathlib.Path('/etc/sysctl.d/90-home-gateway.conf')
 BACKUP = pathlib.Path('/var/lib/home-gateway/host-before')
-DOCKER_NETWORK = {'bridge': 'none', 'iptables': False, 'ip6tables': False, 'ip-forward': False}
 TAILSCALE_RECEIPT = pathlib.Path('/var/lib/home-gateway/tailscale-managed.json')
 UPLINK_RA = '[Network]\nIPv6AcceptRA=yes\n\n[IPv6AcceptRA]\nUseDNS=no\nUseDomains=no\nDHCPv6Client=no\n'
 APT = ['apt-get', '-o', 'Acquire::Retries=2', '-o', 'Acquire::http::Timeout=20',
@@ -88,18 +86,6 @@ def sysctl_text(interface, tailscale_exit=False, networkd=False):
     return ''.join(key + '=' + value + '\n' for key, value in sysctls(interface, tailscale_exit, networkd).items())
 
 
-def docker_settings(existing):
-    value = dict(existing)
-    for key, expected in DOCKER_NETWORK.items():
-        if key in value and value[key] != expected:
-            raise ValueError('Existing Docker setting conflicts: ' + key)
-        value[key] = expected
-    value.setdefault('log-driver', 'local')
-    if value['log-driver'] == 'local':
-        value.setdefault('log-opts', {'max-size': '10m', 'max-file': '3'})
-    return value
-
-
 def managed_tailscale_table(family, name):
     """Accept only project-installed Tailscale tables, rejecting foreign hooks."""
     if family not in ('ip', 'ip6') or name not in ('filter', 'nat', 'mangle'):
@@ -156,14 +142,21 @@ def tailscale_connmark_rule(chain):
             {'mangle': {'key': {target: {'key': 'mark'}}, 'value': {'&': [{source: {'key': 'mark'}}, 0xff0000]}}}]
 
 
+def workload_firewall_tables():
+    """Docker workloads may retain their legacy iptables-nft tables."""
+    if not shutil.which('docker'):
+        return set()
+    return {('ip', 'filter'), ('ip', 'nat'), ('ip6', 'filter'), ('ip6', 'nat')}
+
+
 def inspect(value):
     interface, address, gateway, controller = settings(value)
     blockers, changes = [], []
     release = dict(line.split('=', 1) for line in read('/etc/os-release').splitlines() if '=' in line)
-    if (release.get('ID', '').strip('"'), release.get('VERSION_ID', '').strip('"')) != ('ubuntu', '24.04'):
-        blockers.append('Supported target: Ubuntu 24.04 amd64')
+    if release.get('ID', '').strip('"') != 'ubuntu' or release.get('VERSION_ID', '').strip('"') not in ('24.04', '26.04'):
+        blockers.append('Supported target: Ubuntu 24.04 or 26.04 amd64')
     if command(['uname', '-m']).stdout.strip() != 'x86_64':
-        blockers.append('The pinned image and Mihomo binary require amd64')
+        blockers.append('The Mihomo binary requires amd64')
     if 'microsoft' in read('/proc/sys/kernel/osrelease').lower():
         blockers.append('WSL can manage a target, but is not a supported gateway target')
     if read('/proc/1/comm').strip() != 'systemd' or pathlib.Path('/.dockerenv').exists():
@@ -206,34 +199,24 @@ def inspect(value):
         result = command(['nft', '-j', 'list', 'tables'])
         if result.returncode:
             blockers.append('Unable to inspect the current firewall')
-        elif any((item['table'].get('family'), item['table']['name']) not in (
-                    ('inet', 'home_gateway_base'), ('inet', 'home_gateway_proxy')) and not managed_tailscale_table(
-                        item['table'].get('family'), item['table']['name'])
-                 for item in json.loads(result.stdout).get('nftables', []) if 'table' in item):
-            blockers.append('Unmanaged firewall tables exist; automatic initialization is limited to a dedicated target')
+        else:
+            allowed_tables = {('inet', 'home_gateway_base'), ('inet', 'home_gateway_proxy')}
+            allowed_tables |= workload_firewall_tables()
+            if any((item['table'].get('family'), item['table']['name']) not in allowed_tables
+                   and not managed_tailscale_table(item['table'].get('family'), item['table']['name'])
+                   for item in json.loads(result.stdout).get('nftables', []) if 'table' in item):
+                blockers.append('Unmanaged firewall tables exist; remove unrelated firewall configuration before preparing the gateway')
     else:
         changes.append('Install nftables')
-    try:
-        current = json.loads(read(DAEMON, '{}'))
-        desired = docker_settings(current)
-        if current != desired:
-            changes.append('Add missing Docker gateway settings, retaining other keys')
-    except (ValueError, TypeError):
-        blockers.append('Existing Docker configuration is invalid or has conflicting network settings')
-    if shutil.which('docker'):
-        containers = command(['docker', 'ps', '-a', '--format', '{{.Names}}'])
-        if containers.returncode:
-            blockers.append('The existing Docker daemon is unavailable')
-        elif any(name != 'home-gateway' for name in containers.stdout.splitlines()):
-            blockers.append('Other Docker containers exist; use a dedicated gateway target')
-        if command(['docker', 'compose', 'version']).returncode:
-            blockers.append('The existing Docker installation needs the Compose v2 plugin')
-    else:
-        changes.append('Install Docker Engine and Compose v2')
-        for package in ('docker.io', 'podman-docker', 'containerd', 'runc'):
-            if command(['dpkg-query', '-W', '-f=${db:Status-Status}', package]).stdout.strip() == 'installed':
-                blockers.append('Remove conflicting package before initialization: ' + package)
-    if command(['python3', '-c', 'import yaml']).returncode:
+    if not shutil.which('openconnect'):
+        changes.append('Install openconnect')
+    if not pathlib.Path('/usr/share/vpnc-scripts/vpnc-script').exists():
+        changes.append('Install vpnc-scripts')
+    if not shutil.which('curl') or not pathlib.Path('/etc/ssl/certs/ca-certificates.crt').exists():
+        changes.append('Install curl and CA certificates')
+    if not shutil.which('modprobe'):
+        changes.append('Install kmod')
+    if command(['/usr/bin/python3', '-c', 'import yaml']).returncode:
         changes.append('Install python3-yaml')
     if command(['systemctl', 'is-active', '--quiet', 'systemd-resolved']).returncode:
         blockers.append('Enable systemd-resolved before preparing the gateway')
@@ -278,50 +261,26 @@ def apply(value):
     if report['blockers'] or report['ready']:
         return report
     interface, _, _, _ = settings(value)
-    existing = json.loads(read(DAEMON, '{}'))
-    desired = docker_settings(existing)
-    docker_present = bool(shutil.which('docker'))
-    # Changing a running gateway's daemon would interrupt networking. Its settings
-    # must be repaired explicitly rather than restarting it during preparation.
-    if docker_present and existing != desired and command(
-            ['docker', 'ps', '--format', '{{.Names}}']).stdout.strip():
-        report['blockers'].append('Stop the gateway before changing Docker daemon settings')
-        report['supported'] = report['ready'] = False
-        return report
     dependencies = []
     install_nft = not shutil.which('nft')
-    if command(['python3', '-c', 'import yaml']).returncode:
+    if command(['/usr/bin/python3', '-c', 'import yaml']).returncode:
         dependencies.append('python3-yaml')
     if install_nft:
         dependencies.append('nftables')
+    if not shutil.which('openconnect'):
+        dependencies.append('openconnect')
+    if not pathlib.Path('/usr/share/vpnc-scripts/vpnc-script').exists():
+        dependencies.append('vpnc-scripts')
+    if not shutil.which('curl') or not pathlib.Path('/etc/ssl/certs/ca-certificates.crt').exists():
+        dependencies += ['curl', 'ca-certificates']
     if not shutil.which('modprobe'):
         dependencies.append('kmod')
-    if not docker_present:
-        dependencies += ['ca-certificates', 'curl']
     if dependencies:
         run(APT + ['update'])
         run(APT + ['install', '-y', '--no-install-recommends'] + dependencies)
         if install_nft:
             # A newly installed package must not flush our tables at the next boot.
             run(['systemctl', 'disable', '--now', 'nftables'])
-    if existing != desired:
-        write_owned(DAEMON, json.dumps(desired, indent=2) + '\n')
-    if not docker_present:
-        run(['install', '-d', '-m', '0755', '/etc/apt/keyrings'])
-        run(['curl', '--fail', '--silent', '--show-error', '--location', '--retry', '2',
-             '--retry-max-time', '45', '--connect-timeout', '10', '--max-time', '60',
-             'https://download.docker.com/linux/ubuntu/gpg', '-o', '/etc/apt/keyrings/docker.asc'], timeout=90)
-        pathlib.Path('/etc/apt/keyrings/docker.asc').chmod(0o644)
-        write_owned('/etc/apt/sources.list.d/docker.sources',
-                    'Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble\n'
-                    'Components: stable\nArchitectures: amd64\nSigned-By: /etc/apt/keyrings/docker.asc\n')
-        run(APT + ['update'])
-        run(APT + ['install', '-y', 'docker-ce', 'docker-ce-cli', 'containerd.io',
-                   'docker-buildx-plugin', 'docker-compose-plugin'])
-    if not docker_present or existing != desired:
-        run(['systemctl', 'enable', '--now', 'docker'])
-        if docker_present:
-            run(['systemctl', 'restart', 'docker'])
     run(['modprobe', 'tun'])
     tailscale_exit = value.get('tailscale_exit', False)
     ra = networkd_ra(interface) if tailscale_exit else None
