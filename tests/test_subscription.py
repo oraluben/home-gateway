@@ -1,5 +1,3 @@
-import copy
-import importlib.util
 import pathlib
 import sys
 import tempfile
@@ -8,12 +6,10 @@ from unittest.mock import patch
 import urllib.parse
 import yaml
 
-root = pathlib.Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location('updater', root / 'update-subscription.py')
-updater = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(updater)
-sys.path.insert(0, str(root / 'image'))
-import configuration
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from gateway import config as configuration
+from gateway import subscription as updater
 
 
 class SubscriptionTests(unittest.TestCase):
@@ -31,15 +27,16 @@ class SubscriptionTests(unittest.TestCase):
             'rules': ['MATCH,general-egress'],
             'rule-providers': {},
         }))
-        self.configuration = self.enterContext(patch.object(configuration, 'CONFIG', self.directory / 'gateway.yaml'))
-        self.config = {'network': {'interface': 'eth0'},
-                       'mihomo': {'external-controller': '192.168.1.201:9090', 'secret': 'test-key'},
+        self.enterContext(patch.object(configuration, 'CONFIG', self.directory / 'gateway.yaml'))
+        self.enterContext(patch.object(configuration, 'DATA', self.directory))
+        self.config = {'network': {'interface': 'lan0'},
+                       'mihomo': {'external-controller': '0.0.0.0:9090', 'secret': 'test-key'},
                        'policy': {'roles': {'general-egress': 'Main'}},
                        'subscription': {'enabled': True, 'url': 'https://example.invalid/subscription',
                                         'required_groups': ['AI', 'Main'],
                                         'fallback_filters': {'AI': 'US', 'Main': 'HK'}}}
         self.subscription = {'proxies': [{'name': n, 'type': 'http', 'server': '127.0.0.1', 'port': 1234}
-                                        for n in ['US-1', 'US-2', 'HK-1', 'HK-2']],
+                                         for n in ['US-1', 'US-2', 'HK-1', 'HK-2']],
                              'proxy-groups': [{'name': n, 'type': 'select',
                                                'proxies': ['US-1', 'US-2', 'HK-1', 'HK-2']} for n in ['AI', 'Main']],
                              'rules': ['MATCH,Main'], 'external-controller': '0.0.0.0:1', 'secret': ''}
@@ -67,7 +64,7 @@ class SubscriptionTests(unittest.TestCase):
 
     def refresh(self, body=None, valid=True):
         body = body if body is not None else yaml.safe_dump(self.subscription).encode()
-        with patch.object(updater, 'DATA', self.directory), patch.object(updater, 'download', return_value=body), \
+        with patch.object(updater, 'download', return_value=body), \
              patch.object(updater, 'api', side_effect=self.api), \
              patch.object(updater.subprocess, 'run') as validation:
             validation.return_value.returncode = 0 if valid else 1
@@ -78,9 +75,10 @@ class SubscriptionTests(unittest.TestCase):
         self.assertTrue(result['changed'])
         self.assertEqual(self.selected, {'AI': 'US-2', 'Main': 'HK-2'})
         runtime = yaml.safe_load(self.runtime.read_bytes())
-        self.assertEqual(runtime['external-controller'], '192.168.1.201:9090')
+        self.assertEqual(runtime['external-controller'], '0.0.0.0:9090')
         self.assertEqual(runtime['secret'], 'test-key')
         self.assertEqual(runtime['tun'], {'enable': False})
+        self.assertNotIn('interface-name', runtime)
         self.assertEqual((self.directory / 'subscription/previous.yaml').read_bytes(), b'previous-cache')
 
     def test_invalid_config_never_changes_working_files(self):
@@ -126,15 +124,15 @@ class SubscriptionTests(unittest.TestCase):
 
     def test_validation_uses_the_local_mihomo_binary(self):
         body = yaml.safe_dump(self.subscription).encode()
-        with patch.object(updater, 'DATA', self.directory), patch.object(updater, 'download', return_value=body), \
-                patch.object(updater, 'api', side_effect=self.api), \
-                patch.object(updater.shutil, 'which', return_value='/opt/test/mihomo'), \
-                patch.object(updater.subprocess, 'run') as validation:
+        with patch.object(configuration, 'PROJECT', self.directory / 'no-opt'), \
+             patch.object(updater, 'download', return_value=body), \
+             patch.object(updater, 'api', side_effect=self.api), \
+             patch.object(updater.shutil, 'which', return_value='/opt/test/mihomo'), \
+             patch.object(updater.subprocess, 'run') as validation:
             validation.return_value.returncode = 0
             updater.refresh(self.config)
         command = validation.call_args.args[0]
         self.assertEqual(command[0], '/opt/test/mihomo')
-        self.assertNotIn('docker', command)
         self.assertEqual(command[command.index('-d') + 1], str(self.directory / 'mihomo'))
         self.assertTrue(command[command.index('-f') + 1].endswith('validate-subscription.yaml'))
 

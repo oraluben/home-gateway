@@ -3,12 +3,14 @@ import json
 import pathlib
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'image'))
-import network
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from gateway import network
 
 RULE = {'priority': 17001, 'src': 'all', 'fwmark': '0x7001', 'table': '17001'}
 ROUTE = {'type': 'local', 'dst': 'default', 'dev': 'lo', 'table': 17001, 'scope': 'host'}
@@ -103,36 +105,63 @@ class ProxyRoutingTests(unittest.TestCase):
                 network.proxy_routing_status()
 
 
-class RemoteIngressTests(unittest.TestCase):
-    def config(self, enabled=False):
-        return {'network': {'interface': 'eth0', 'clients': ['192.168.1.0/24'], 'tailscale_exit': enabled},
+class FirewallAndResolvedTests(unittest.TestCase):
+    def config(self, enabled=False, controller='0.0.0.0:9090'):
+        return {'network': {'interface': 'lan0', 'address': '192.168.1.201/24',
+                            'lan_service_ports': [3425, 3430],
+                            'clients': ['192.168.1.0/24', '192.168.2.0/24'],
+                            'tailscale_exit': enabled},
                 'vpn': {'interface': 'vpn0'},
-                'mihomo': {'external-controller': '192.168.1.201:9090', 'secret': 'test-key'}}
+                'mihomo': {'external-controller': controller, 'secret': 'test-key'}}
 
-    def rules(self, operation, enabled):
+    def rules(self, operation, enabled=False, controller='0.0.0.0:9090'):
         with patch.object(network, 'replace_table') as replace, patch.object(network, 'ensure_proxy_routing'):
-            operation(self.config(enabled), {'prefixes': ['10.2.0.0/16'], 'dns': ['10.2.1.1'], 'up': False})
+            operation(self.config(enabled, controller),
+                      {'prefixes': ['10.2.0.0/16'], 'dns': ['10.2.1.1'], 'up': False})
         return replace.call_args.args[1]
+
+    def test_base_firewall_guards_vpn_input_host_output_and_clamps_vpn_mss(self):
+        body = self.rules(network.apply_base, False)
+        self.assertIn('iifname "vpn0" ct state { established, related } accept', body)
+        self.assertIn('iifname "vpn0" counter reject', body)
+        self.assertIn('iifname != "vpn0" ip saddr @clients tcp dport { 3425, 3430, 9090 } accept', body)
+        self.assertIn('iifname "tailscale0" ip saddr 100.64.0.0/10 tcp dport { 3425, 3430, 9090 } accept', body)
+        self.assertIn('oifname "vpn0" tcp flags syn / syn,rst tcp option maxseg size set rt mtu', body)
+        self.assertIn('iifname "vpn0" tcp flags syn / syn,rst tcp option maxseg size set rt mtu', body)
+        self.assertIn('chain output_guard', body)
+        self.assertIn('ip daddr @corporate oifname != { "vpn0", "lo" } counter reject', body)
+        self.assertNotIn('10.0.0.0/8', body)
 
     def test_remote_corporate_protection_survives_vpn_down_and_is_scoped_to_tailscale(self):
         body = self.rules(network.apply_base, True)
         self.assertIn('iifname "tailscale0" ip saddr 100.64.0.0/10 ip daddr @corporate oifname != "vpn0" counter reject', body)
-        self.assertIn('iifname "tailscale0" ip saddr 100.64.0.0/10 oifname { "eth0", "vpn0" } counter masquerade', body)
+        self.assertIn('iifname "tailscale0" ip saddr 100.64.0.0/10 oifname { "lan0", "vpn0" } counter masquerade', body)
         self.assertIn('iifname "tailscale0" meta nfproto ipv6 counter reject with icmpv6 type no-route', body)
-        self.assertNotIn('tailscale0', body.split('chain controller_guard')[1].split('chain forward_guard')[0])
 
     def test_remote_proxy_capture_excludes_local_and_corporate_destinations_before_tproxy(self):
         body = self.rules(network.proxy_on, True)
         self.assertIn('iifname "tailscale0" ip saddr 100.64.0.0/10 counter jump proxy', body)
         for exception in ('fib daddr type local return', 'ip daddr @corporate return', '100.64.0.0/10', 'th dport 53 return'):
             self.assertLess(body.index(exception), body.index('tproxy ip'))
-        self.assertIn('iifname "eth0" ip saddr @clients jump proxy', body)
+        self.assertIn('iifname "lan0" ip saddr @clients jump proxy', body)
 
     def test_remote_ingress_is_optional_and_rejects_string_boolean(self):
-        for operation in (network.apply_base, network.proxy_on):
-            self.assertNotIn('tailscale0', self.rules(operation, False))
+        self.assertNotIn('tailscale0', self.rules(network.proxy_on, False))
         with self.assertRaises(ValueError):
             network.tailscale_exit_enabled(self.config('false'))
+
+    def test_configure_resolved_uses_static_config_address_without_requiring_carrier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dropin = pathlib.Path(directory) / '90-home-gateway.conf'
+            calls = []
+            with patch.object(network, 'run', side_effect=lambda args, **_: calls.append(args) or types.SimpleNamespace(returncode=0)):
+                network.configure_resolved(self.config(), dropin=dropin)
+                self.assertIn('DNSStubListenerExtra=192.168.1.201', dropin.read_text())
+                self.assertIn(['systemctl', 'restart', 'systemd-resolved'], calls)
+                calls.clear()
+                # Second call when unchanged and active does not pointlessly restart systemd-resolved.
+                network.configure_resolved(self.config(), dropin=dropin)
+                self.assertNotIn(['systemctl', 'restart', 'systemd-resolved'], calls)
 
 
 if __name__ == '__main__':

@@ -1,11 +1,14 @@
 import pathlib
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'image'))
-import component
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from gateway import config as _config
+from gateway import daemon
 
 
 class Process:
@@ -22,16 +25,18 @@ class Process:
 class ComponentTests(unittest.TestCase):
     def setUp(self):
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
-        self.enterContext(patch.object(component, 'DATA', pathlib.Path(self.directory)))
+        self.root = pathlib.Path(self.directory)
+        self.enterContext(patch.object(_config, 'DATA', self.root / 'data'))
+        self.enterContext(patch.object(_config, 'RUN', self.root / 'run'))
         self.now = 0
-        self.enterContext(patch.object(component.time, 'monotonic', side_effect=lambda: self.now))
-        self.enterContext(patch.object(component, 'read_policy', return_value={'up': True}))
-        self.save = self.enterContext(patch.object(component, 'save_json'))
-        self.enterContext(patch.object(component.os, 'killpg'))
+        self.enterContext(patch.object(daemon.time, 'monotonic', side_effect=lambda: self.now))
+        self.enterContext(patch.object(daemon, 'read_policy', return_value={'up': True}))
+        self.save = self.enterContext(patch.object(daemon, 'save_json'))
+        self.enterContext(patch.object(daemon.os, 'killpg'))
         self.enterContext(patch('builtins.print'))
-        self.spawn = self.enterContext(patch.object(component.subprocess, 'Popen', side_effect=lambda *_, **__: Process()))
-        self.vpn = component.Component('vpn', ['fake-openconnect'], 4, retry_delay=15,
-                                       retry_max_delay=60, stable_reset_seconds=600)
+        self.spawn = self.enterContext(patch.object(daemon.subprocess, 'Popen', side_effect=lambda *_, **__: Process()))
+        self.vpn = daemon.Component('vpn', ['fake-openconnect'], 4, retry_delay=15,
+                                    retry_max_delay=60, stable_reset_seconds=600)
         self.addCleanup(lambda: self.vpn.log.close() if self.vpn.log and not self.vpn.log.closed else None)
 
     def fail(self):
@@ -56,6 +61,23 @@ class ComponentTests(unittest.TestCase):
         self.assertEqual(self.spawn.call_count, 4)
         self.assertEqual(self.save.call_count, 4)
         self.assertFalse(self.save.call_args.args[1]['up'])
+
+    def test_preconnect_probe_preserves_auth_budget_during_modem_reboot(self):
+        online = {'reachable': False}
+        gated = daemon.Component('vpn', ['fake-openconnect'], 4, retry_delay=15,
+                                 retry_max_delay=60, preconnect=lambda: online['reachable'])
+        self.addCleanup(lambda: gated.log.close() if gated.log and not gated.log.closed else None)
+        for _ in range(40):
+            gated.poll()
+            self.assertEqual(gated.status()['state'], 'waiting-network')
+            self.assertEqual(gated.attempts, 0)
+            self.now += 5
+        self.assertEqual(self.spawn.call_count, 0)
+        online['reachable'] = True
+        gated.poll()
+        self.assertEqual(gated.status()['state'], 'running')
+        self.assertEqual(gated.attempts, 1)
+        self.assertEqual(self.spawn.call_count, 1)
 
     def test_retry_waits_for_the_deadline_and_reports_countdown(self):
         self.vpn.poll()
@@ -128,11 +150,37 @@ class ComponentTests(unittest.TestCase):
     def test_retry_policy_rejects_invalid_budgets_and_timing(self):
         for attempts in (0, -1, 21, '4'):
             with self.subTest(attempts=attempts), self.assertRaises(ValueError):
-                component.Component('vpn', [], attempts)
+                daemon.Component('vpn', [], attempts)
         for timing in ({'retry_delay': 0}, {'retry_delay': 10, 'retry_max_delay': 5},
                        {'stable_reset_seconds': -1}):
             with self.subTest(timing=timing), self.assertRaises(ValueError):
-                component.Component('vpn', [], 4, **timing)
+                daemon.Component('vpn', [], 4, **timing)
+
+
+class DnsSelfHealingTests(unittest.TestCase):
+    def test_systemd_resolved_restart_reapplies_vpn_split_dns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            now = {'t': 100.0}
+            pids = iter(['1001', '1001', '2002', '2002'])
+            calls = []
+            policy = {'up': True, 'dns': ['10.2.1.1'], 'domains': ['corp.internal']}
+            sync = daemon.DnsSynchronizer('vpn0')
+            with patch.object(_config, 'RUN', root), \
+                 patch.object(daemon.time, 'monotonic', side_effect=lambda: now['t']), \
+                 patch.object(daemon.pathlib.Path, 'exists', return_value=True), \
+                 patch.object(sync, '_current_resolved_pid', side_effect=lambda: next(pids)), \
+                 patch.object(daemon, 'run', side_effect=lambda args, **_: calls.append(args) or types.SimpleNamespace(returncode=0)):
+                sync.poll(policy)
+                self.assertIn(['resolvectl', 'dns', 'vpn0', '10.2.1.1'], calls)
+                calls.clear()
+                now['t'] += 5.0
+                sync.poll(policy)
+                self.assertEqual(calls, [])
+                now['t'] += 15.0  # Triggers PID check -> sees new MainPID 2002 after apt restart!
+                sync.poll(policy)
+                self.assertIn(['resolvectl', 'dns', 'vpn0', '10.2.1.1'], calls)
+                self.assertIn(['resolvectl', 'domain', 'vpn0', '~corp.internal'], calls)
 
 
 if __name__ == '__main__':

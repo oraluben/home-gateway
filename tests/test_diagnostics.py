@@ -1,3 +1,5 @@
+import importlib.machinery
+import importlib.util
 import io
 import json
 import os
@@ -10,8 +12,14 @@ import unittest
 from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'image'))
-import diagnostics
+sys.path.insert(0, str(ROOT))
+from gateway import config as _config
+from gateway import deploy, diagnostics
+
+loader = importlib.machinery.SourceFileLoader('gatewayctl_cli', str(ROOT / 'gatewayctl'))
+spec = importlib.util.spec_from_loader('gatewayctl_cli', loader)
+gatewayctl = importlib.util.module_from_spec(spec)
+loader.exec_module(gatewayctl)
 
 
 def healthy_status():
@@ -24,14 +32,19 @@ def healthy_status():
 
 
 class DiagnosticsTests(unittest.TestCase):
-    def test_status_never_emits_credentials_or_subscription_url(self):
+    def test_status_reads_tmpfs_run_and_never_emits_credentials(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
-            for name, value in {'status.json': healthy_status()['controller'],
-                                'deployment.json': {'version': 'test', 'private_field': 'PRIVATE-CONTENT'},
-                                'subscription-status.json': {'state': 'success', 'url': 'PRIVATE-URL', 'secret': 'PRIVATE-CONTENT'}}.items():
-                (root / name).write_text(json.dumps(value))
-            config = {'network': {'interface': 'eth0'}, 'mihomo': {'secret': 'PRIVATE-CONTENT'},
+            run_dir = root / 'run'
+            data_dir = root / 'data'
+            run_dir.mkdir()
+            data_dir.mkdir()
+            (run_dir / 'status.json').write_text(json.dumps(healthy_status()['controller']))
+            (data_dir / 'deployment.json').write_text(json.dumps({'version': 'test', 'private_field': 'PRIVATE-CONTENT'}))
+            (data_dir / 'subscription-status.json').write_text(
+                json.dumps({'state': 'success', 'url': 'PRIVATE-URL', 'secret': 'PRIVATE-CONTENT'})
+            )
+            config = {'network': {'interface': 'lan0'}, 'mihomo': {'secret': 'PRIVATE-CONTENT'},
                       'vpn': {'username': 'PRIVATE-USER'}, 'subscription': {'url': 'PRIVATE-URL'}}
             read_text = pathlib.Path.read_text
 
@@ -40,7 +53,8 @@ class DiagnosticsTests(unittest.TestCase):
                     return '1\n'
                 return '0\n' if str(path).endswith('/src_valid_mark') else read_text(path, *args, **kwargs)
 
-            with patch.object(diagnostics, 'DATA', root), patch.object(diagnostics, 'load_config', return_value=config), \
+            with patch.object(_config, 'RUN', run_dir), patch.object(_config, 'DATA', data_dir), \
+                 patch.object(_config, 'load_config', return_value=config), \
                  patch.object(diagnostics, 'proxy_routing_status', return_value={'ready': True}), \
                  patch.object(diagnostics, 'command', return_value=types.SimpleNamespace(returncode=0, stdout='[]')), \
                  patch.object(pathlib.Path, 'read_text', read):
@@ -48,7 +62,7 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertTrue(value['supervisor_status_fresh'])
                 for secret in ('PRIVATE-CONTENT', 'PRIVATE-URL', 'PRIVATE-USER'):
                     self.assertNotIn(secret, json.dumps(value))
-                os.utime(root / 'status.json', (0, 0))
+                os.utime(run_dir / 'status.json', (0, 0))
                 self.assertFalse(diagnostics.status()['supervisor_status_fresh'])
 
     def test_unhealthy_vpn_dns_or_routing_produces_nonzero_status(self):
@@ -56,13 +70,15 @@ class DiagnosticsTests(unittest.TestCase):
                  ('DNS', {'dns_policy': {'vpn_dns_active': False}}),
                  ('supervisor', {'supervisor_status_fresh': False}),
                  ('base', {'base_rules_present': False}),
-                 ('proxy', {'controller': {'transparent_proxy': True, 'components': {'clash': {}}}, 'proxy_routing': {'ready': False}}),
+                 ('proxy', {'controller': {'transparent_proxy': True, 'components': {'clash': {}}},
+                            'proxy_routing': {'ready': False}}),
                  ('source-validation', {'controller': {'transparent_proxy': True, 'components': {'clash': {}}},
                                         'source_validation': {'ready': False}})]
         for name, overrides in cases:
-            with self.subTest(name=name), patch.object(diagnostics, 'status', return_value={**healthy_status(), **overrides}), \
+            with self.subTest(name=name), \
+                 patch.object(diagnostics, 'status', return_value={**healthy_status(), **overrides}), \
                  patch('sys.stdout', io.StringIO()):
-                self.assertEqual(diagnostics.main(['status', '--json']), 1)
+                self.assertEqual(diagnostics.run_status_or_check('status', as_json=True), 1)
 
     def test_check_distinguishes_protected_site_from_network_failure(self):
         for code, expected in (('200', True), ('204', True), ('401', True), ('403', True), ('000', False), ('503', False)):
@@ -75,62 +91,44 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertFalse(diagnostics.http_check('corporate_web', 'https://private.invalid')['reachable'])
 
     def test_proxy_check_uses_the_mixed_proxy_and_ignores_inherited_bypass(self):
-        with patch.object(diagnostics.subprocess, 'run', return_value=types.SimpleNamespace(returncode=0, stdout='204')) as run:
+        with patch.object(diagnostics.subprocess, 'run',
+                          return_value=types.SimpleNamespace(returncode=0, stdout='204')) as run:
             self.assertTrue(diagnostics.http_check('proxy_web', 'https://example.invalid', True)['reachable'])
         command = run.call_args.args[0]
         self.assertEqual(command[command.index('--proxy') + 1], 'http://127.0.0.1:7897')
         self.assertEqual(command[command.index('--noproxy') + 1], '')
 
-    def test_manual_actions_request_only_the_target_component(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(diagnostics, 'DATA', pathlib.Path(directory)), \
-             patch('sys.stdout', io.StringIO()):
-            self.assertEqual(diagnostics.main(['retry-vpn']), 0)
-            self.assertEqual({item.name for item in pathlib.Path(directory).iterdir()}, {'retry-vpn'})
-
-    def test_logs_are_bounded_without_loading_the_whole_file(self):
+    def test_ctl_writes_trigger_files_to_run_tmpfs_and_tails_logs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
-            (root / 'logs').mkdir()
-            (root / 'logs/vpn.log').write_text('first\nsecond\nthird\n')
+            run_dir, data_dir = root / 'run', root / 'data'
+            (data_dir / 'logs').mkdir(parents=True)
+            (data_dir / 'logs/vpn.log').write_text('first\nsecond\nthird\n')
+            with patch.object(_config, 'RUN', run_dir), patch.object(_config, 'DATA', data_dir), \
+                 patch('sys.stdout', io.StringIO()):
+                self.assertEqual(diagnostics.run_ctl('retry', 'vpn'), 0)
+                self.assertEqual({item.name for item in run_dir.iterdir()}, {'retry-vpn'})
             output = io.StringIO()
-            with patch.object(diagnostics, 'DATA', root), patch('sys.stdout', output):
-                self.assertEqual(diagnostics.main(['logs-vpn', '--lines', '2']), 0)
+            with patch.object(_config, 'DATA', data_dir), patch('sys.stdout', output):
+                self.assertEqual(diagnostics.run_ctl('logs', 'vpn', lines=2), 0)
             self.assertEqual(output.getvalue(), 'second\nthird\n')
 
-    def test_ssh_wrapper_handles_native_commands_and_local_diagnostics(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = pathlib.Path(directory)
-            commands = {'id': '#!/bin/sh\nprintf "0\\n"\n',
-                        'tailscale': '#!/bin/sh\nprintf "%s\\n" "$@"\n',
-                        'journalctl': '#!/bin/sh\nprintf "journal output\\n"\n'}
-            for name, body in commands.items():
-                path = root / name
-                path.write_text(body)
-                path.chmod(0o755)
-            fake_python = root / 'python'
-            fake_python.write_text('#!/bin/sh\nprintf "python:%s\\n" "$@"\n'
-                                   'printf "DATA=%s\\n" "$HOME_GATEWAY_DATA"\n'
-                                   'printf "CONFIG=%s\\n" "$HOME_GATEWAY_CONFIG"\n')
-            fake_python.chmod(0o755)
-            installation = root / 'opt'
-            environment = {**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH'],
-                           'HOME_GATEWAY_ROOT': str(installation), 'HOME_GATEWAY_PYTHON': str(fake_python)}
-            for action, expected in [('tailscale-status', 'status'), ('tailscale-netcheck', 'netcheck')]:
-                result = subprocess.run(['sh', str(ROOT / 'gatewayctl.sh'), action, '--json'],
-                                        env=environment, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0)
-                self.assertEqual(result.stdout.splitlines(), [expected, '--json'])
-            status = subprocess.run(['sh', str(ROOT / 'gatewayctl.sh'), 'status', '--json'],
-                                    env=environment, capture_output=True, text=True)
-            self.assertEqual(status.returncode, 0)
-            self.assertEqual(status.stdout.splitlines(), [
-                'python:' + str(installation / 'image/diagnostics.py'),
-                'python:status', 'python:--json',
-                'DATA=' + str(installation / 'data'),
-                'CONFIG=' + str(installation / 'config/gateway.yaml'),
-            ])
-            logs = subprocess.run(['sh', str(ROOT / 'gatewayctl.sh'), 'logs-system'], env=environment, capture_output=True, text=True)
-            self.assertEqual(logs.stdout, 'journal output\n')
+    def test_user_commands_refuse_direct_sudo_to_protect_user_pass_store(self):
+        with patch.object(deploy.os, 'geteuid', return_value=0):
+            for fn in (lambda: deploy.run_prepare(ROOT),
+                       lambda: deploy.run_deploy(ROOT),
+                       lambda: deploy.run_backup(ROOT)):
+                with self.assertRaisesRegex(RuntimeError, 'normal user'):
+                    fn()
+
+    def test_thin_cli_defaults_to_status_and_routes_ctl(self):
+        with patch.object(gatewayctl.os, 'geteuid', return_value=0), \
+             patch.object(diagnostics, 'run_status_or_check', return_value=0) as st, \
+             patch.object(diagnostics, 'run_ctl', return_value=0) as ctl:
+            self.assertEqual(gatewayctl.main(['--json']), 0)
+            st.assert_called_once_with('status', as_json=True, corporate_url=None)
+            self.assertEqual(gatewayctl.main(['ctl', 'retry', 'clash']), 0)
+            ctl.assert_called_once_with('retry', 'clash', lines=60)
 
 
 if __name__ == '__main__':

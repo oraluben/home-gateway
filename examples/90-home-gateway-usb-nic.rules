@@ -1,0 +1,4 @@
+# /etc/udev/rules.d/90-home-gateway-usb-nic.rules
+# Disable USB autosuspend on USB Ethernet adapters to prevent idle link drops.
+ACTION=="add", SUBSYSTEM=="usb", ATTR{bInterfaceClass}=="02", TEST=="../../power/control", ATTR{../../power/control}="on"
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="lan0", RUN+="/bin/sh -c 'echo on > /sys/class/net/lan0/device/../power/control 2>/dev/null || true'"

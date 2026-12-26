@@ -1,0 +1,241 @@
+"""Firewall tables, transparent proxy policy routing, DNS listener, and Tailscale routes."""
+import ipaddress
+import json
+import pathlib
+import re
+import subprocess
+
+try:
+    from . import config as _config
+except ImportError:
+    import config as _config
+
+controller_listener = _config.controller_listener
+read_json = _config.read_json
+save_json = _config.save_json
+tailscale_exit_enabled = _config.tailscale_exit_enabled
+
+# Leave Tailscale's reserved bits 16:23 (0xff0000) clear, including its connmark rules.
+MARK = '0x7001'
+TABLE = '17001'
+RULE_PRIORITY = '17001'
+TAILSCALE_INTERFACE = 'tailscale0'
+TAILSCALE_CLIENTS = '100.64.0.0/10'
+RESOLVED_DROPIN = pathlib.Path('/etc/systemd/resolved.conf.d/90-home-gateway.conf')
+
+
+def lan_service_ports(config):
+    ports = config['network'].get('lan_service_ports', [])
+    if not isinstance(ports, list):
+        raise ValueError('network.lan_service_ports must be a list of TCP ports')
+    validated = set()
+    for port in ports:
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError('Invalid TCP port in network.lan_service_ports')
+        validated.add(port)
+    return sorted(validated)
+
+
+def run(args, check=True, input=None, env=None):
+    return subprocess.run(args, input=input, text=True, capture_output=True,
+                          timeout=25, check=check, env=env)
+
+
+def read_policy():
+    value = read_json(_config.DATA / 'vpn-policy.json')
+    if isinstance(value, dict):
+        return value
+    return {'up': False, 'prefixes': [], 'dns': [], 'domains': []}
+
+
+def validated_networks(values):
+    return sorted({str(ipaddress.IPv4Network(v, strict=False)) for v in values})
+
+
+def interface_name(value):
+    if not re.fullmatch(r'[a-zA-Z0-9_.-]{1,15}', value):
+        raise ValueError('Invalid network interface name')
+    return value
+
+
+def advertised_prefixes(policy):
+    values = list(policy.get('prefixes', [])) + [value + '/32' for value in policy.get('dns', [])]
+    networks = [ipaddress.IPv4Network(value, strict=False) for value in values]
+    reserved = ipaddress.IPv4Network(TAILSCALE_CLIENTS)
+    if any(network.prefixlen == 0 or network.overlaps(reserved) for network in networks):
+        raise ValueError('VPN routes overlap the Tailnet or contain a default route')
+    return [str(network) for network in ipaddress.collapse_addresses(networks)]
+
+
+def desired_routes(policy, preferences):
+    published = preferences.get('AdvertiseRoutes') or []
+    return advertised_prefixes(policy) if '0.0.0.0/0' in published else []
+
+
+def replace_table(name, definition):
+    exists = run(['nft', 'list', 'table', 'inet', name], check=False).returncode == 0
+    commands = (f'delete table inet {name}\n' if exists else '') + definition
+    try:
+        run(['nft', '-f', '-'], input=commands)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError('nft rules rejected: ' + error.stderr.strip()) from error
+
+
+def apply_base(config, policy):
+    lan = interface_name(config['network']['interface'])
+    vpn = interface_name(config['vpn']['interface'])
+    clients = ', '.join(validated_networks(config['network']['clients']))
+    corporate = ', '.join(validated_networks(policy.get('prefixes', []) +
+                                             [x + '/32' for x in policy.get('dns', [])]))
+    corporate_elements = f'elements = {{ {corporate} }};' if corporate else ''
+    controller_address, controller_port = controller_listener(config)
+    guarded_ports = sorted(set(lan_service_ports(config)) | (
+        set() if ipaddress.IPv4Address(controller_address).is_loopback else {controller_port}
+    ))
+    port_rules = ''
+    if guarded_ports:
+        ports_expr = ', '.join(str(port) for port in guarded_ports)
+        port_rules = f'''    iifname "lo" tcp dport {{ {ports_expr} }} accept
+    iifname != "{vpn}" ip saddr @clients tcp dport {{ {ports_expr} }} accept
+    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} tcp dport {{ {ports_expr} }} accept
+    tcp dport {{ {ports_expr} }} counter reject with tcp reset
+'''
+    remote_guard = remote_nat = ipv6_guard = ''
+    if tailscale_exit_enabled(config):
+        remote_guard = (f'    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} '
+                        f'ip daddr @corporate oifname != "{vpn}" counter reject with icmp type admin-prohibited\n')
+        remote_nat = (f'    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} '
+                      f'oifname {{ "{lan}", "{vpn}" }} counter masquerade\n')
+        ipv6_guard = (f'    iifname "{TAILSCALE_INTERFACE}" meta nfproto ipv6 '
+                      f'counter reject with icmpv6 type no-route\n')
+    replace_table('home_gateway_base', f'''table inet home_gateway_base {{
+  set clients {{ type ipv4_addr; flags interval; auto-merge; elements = {{ {clients} }}; }}
+  set corporate {{ type ipv4_addr; flags interval; auto-merge; {corporate_elements} }}
+  chain input_guard {{
+    type filter hook input priority -5; policy accept;
+    iifname "{vpn}" ct state {{ established, related }} accept
+    iifname "{vpn}" ip protocol icmp icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} accept
+    iifname "{vpn}" counter reject
+{port_rules}  }}
+  chain forward_guard {{
+    type filter hook forward priority -5; policy accept;
+    oifname "{vpn}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
+    iifname "{vpn}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
+    ip saddr @clients ip daddr @corporate oifname != "{vpn}" counter reject with icmp type admin-prohibited
+{remote_guard}{ipv6_guard}\
+  }}
+  chain output_guard {{
+    type filter hook output priority -5; policy accept;
+    ip daddr @corporate oifname != {{ "{vpn}", "lo" }} counter reject with icmp type admin-prohibited
+  }}
+  chain source_nat {{
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr @clients oifname {{ "{lan}", "{vpn}" }} counter masquerade
+{remote_nat}\
+  }}
+}}\n''')
+
+
+def resolve_lan_address(config):
+    configured = config['network'].get('address')
+    if configured:
+        return str(ipaddress.IPv4Interface(configured).ip)
+    interface = interface_name(config['network']['interface'])
+    addresses = json.loads(run(['ip', '-j', '-4', 'address', 'show', 'dev', interface]).stdout)
+    try:
+        return next(a['local'] for entry in addresses for a in entry.get('addr_info', [])
+                    if a.get('scope') == 'global')
+    except StopIteration:
+        raise RuntimeError(f'No IPv4 address configured on {interface}') from None
+
+
+def configure_resolved(config, dropin=RESOLVED_DROPIN):
+    address = resolve_lan_address(config)
+    desired = f'[Resolve]\nDNSStubListenerExtra={address}\nLLMNR=no\nMulticastDNS=no\n'
+    dropin = pathlib.Path(dropin)
+    dropin.parent.mkdir(parents=True, exist_ok=True)
+    changed = not dropin.exists() or dropin.read_text() != desired
+    if changed:
+        dropin.write_text(desired)
+        dropin.chmod(0o644)
+    active = run(['systemctl', 'is-active', '--quiet', 'systemd-resolved'], check=False).returncode == 0
+    if changed or not active:
+        run(['systemctl', 'restart', 'systemd-resolved'])
+
+
+def proxy_off():
+    run(['nft', 'delete', 'table', 'inet', 'home_gateway_proxy'], check=False)
+    for mark in (MARK, '0x17001'):
+        run(['ip', '-4', 'rule', 'del', 'priority', RULE_PRIORITY, 'fwmark', mark,
+             'lookup', TABLE], check=False)
+    run(['ip', '-4', 'route', 'flush', 'table', TABLE], check=False)
+
+
+def proxy_routing_status():
+    """Check kernel routing, independently of the proxy's listening socket."""
+    rules = json.loads(run(['ip', '-j', '-4', 'rule', 'show']).stdout)
+    reserved = [rule for rule in rules if rule.get('priority') == int(RULE_PRIORITY)]
+
+    def number(value):
+        return int(str(value), 0) if str(value).startswith('0x') else int(value)
+
+    def matches(rule):
+        try:
+            return (rule.get('src', 'all') == 'all' and rule.get('dst', 'all') == 'all'
+                    and number(rule.get('fwmark', 0)) == number(MARK)
+                    and number(rule.get('fwmask', '0xffffffff')) == 0xffffffff
+                    and str(rule.get('table')) == TABLE
+                    and not any(key in rule for key in ('iif', 'oif', 'uidrange', 'ipproto',
+                                                        'sport', 'dport', 'not', 'goto',
+                                                        'suppress_prefixlength', 'suppress_ifgroup')))
+        except (ValueError, TypeError):
+            return False
+
+    rule_present = any(matches(rule) for rule in reserved)
+    conflict = any(not matches(rule) for rule in reserved)
+    routes = json.loads(run(['ip', '-j', '-4', 'route', 'show', 'table', 'all']).stdout)
+    local_route = any(route.get('type') == 'local' and route.get('dev') == 'lo'
+                      and str(route.get('table')) == TABLE
+                      and route.get('dst') in ('default', '0.0.0.0/0') for route in routes)
+    return {'ready': rule_present and local_route and not conflict,
+            'rule_present': rule_present, 'local_route_present': local_route,
+            'priority_conflict': conflict}
+
+
+def ensure_proxy_routing():
+    """Restore deleted gateway routes without reloading nftables or reconnecting VPN."""
+    status = proxy_routing_status()
+    if status['priority_conflict']:
+        raise RuntimeError('Routing rule priority 17001 is occupied by another rule')
+    if not status['local_route_present']:
+        run(['ip', '-4', 'route', 'replace', 'local', '0.0.0.0/0', 'dev', 'lo', 'table', TABLE])
+    if not status['rule_present']:
+        run(['ip', '-4', 'rule', 'add', 'priority', RULE_PRIORITY, 'fwmark', MARK, 'lookup', TABLE])
+    return not status['ready']
+
+
+def proxy_on(config, policy):
+    lan = interface_name(config['network']['interface'])
+    clients = ', '.join(validated_networks(config['network']['clients']))
+    corporate = ', '.join(validated_networks(policy.get('prefixes', []) +
+                                             [x + '/32' for x in policy.get('dns', [])]))
+    corporate_elements = f'elements = {{ {corporate} }};' if corporate else ''
+    remote_divert = (f'    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} counter jump proxy\n'
+                     if tailscale_exit_enabled(config) else '')
+    ensure_proxy_routing()
+    replace_table('home_gateway_proxy', f'''table inet home_gateway_proxy {{
+  set clients {{ type ipv4_addr; flags interval; auto-merge; elements = {{ {clients} }}; }}
+  set corporate {{ type ipv4_addr; flags interval; auto-merge; {corporate_elements} }}
+  chain divert {{
+    type filter hook prerouting priority -140; policy accept;
+    iifname "{lan}" ip saddr @clients jump proxy
+{remote_divert}\
+  }}
+  chain proxy {{
+    fib daddr type local return
+    ip daddr @corporate return
+    ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} return
+    meta l4proto {{ tcp, udp }} th dport 53 return
+    meta l4proto {{ tcp, udp }} counter tproxy ip to 127.0.0.1:7893 meta mark set {MARK} accept
+  }}
+}}\n''')

@@ -1,144 +1,98 @@
 # Home Gateway
 
-在 Windows Hyper-V 的 Ubuntu 虚拟机或 Ubuntu 主机上由 systemd 直接运行 Mihomo 和 OpenConnect，让局域网设备共用代理、公司 VPN 和 DNS。两种目标使用同一套代码、配置格式和维护工具；网关本身不依赖 Docker。以一个有线网口的家庭网关为目标，优先考虑日常维护和故障排查。
+在 Ubuntu 24.04 / 26.04 `amd64` 宿主机上由 `systemd` 原生运行单一 Mihomo 与 OpenConnect 实例，让全屋局域网设备、可选 Tailscale 远端客户端以及网关宿主机自身的用户态应用共用同一套分流代理、公司 VPN 和 `systemd-resolved` 分流 DNS。
 
 ```mermaid
 flowchart LR
-  WiFi[手机 / Wi-Fi 设备] --> Router[Wi-Fi 路由器]
-  Router --> VM[Ubuntu 网关：Hyper-V VM / 宿主机]
-  VM --> Modem[光猫 / 上级网关]
-  VM --> VPN[OpenConnect 公司网段]
-  VM --> Proxy[Mihomo 代理节点]
-  Windows[Windows 主机] --> Modem
+  WiFi["手机 / Wi-Fi 设备"] --> Router["Wi-Fi 路由器 (WAN 网关/DNS -> 网关 IP)"]
+  Router --> GW["Ubuntu 宿主机网关 (lan0)"]
+  Local["网关本机终端 / 本地服务"] -->|"127.0.0.1:7897 / vpn0"| GW
+  GW --> Modem["光猫 / 上级网关"]
+  GW --> VPN["OpenConnect 公司网段 (vpn0)"]
+  GW --> Proxy["Mihomo 代理节点"]
 ```
 
-Wi-Fi 路由器的 WAN 网关和 DNS 指向 Ubuntu 网关。使用 Hyper-V 时，Windows 主机可以继续使用上级网关，便于修复虚拟机。此项目只处理 IPv4；下游路由器应关闭 IPv6，避免流量绕开网关。
+此项目面向单有线主口（`lan0`）的无人值守家庭网关，仅处理 IPv4 分流；下游路由器应关闭 IPv6，网关上联口亦默认禁用 IPv6 RA/DHCPv6 防止宿主机流量绕行。
 
-## 已实现
+## 核心特性
 
-- OpenConnect 自动采用服务器下发的 IPv4 网段和 DNS，拒绝意外的全隧道路由。
-- VPN profile 支持密码与 TOTP；种子在 pass 中保存，部署时渲染成只读令牌文件。
-- Mihomo 透明代理；公司网段优先走 VPN，普通流量采用配置的分流策略和 Clash 订阅节点。
-- 每日更新订阅，保留本地网关配置、API 密钥和节点选择。更新失败继续使用上次有效配置；节点删除时按配置的地区筛选回退。
-- MetaCubeXD 网页面板，在受限的局域网地址监听并要求 API 密钥。
-- VPN 有限重试；Mihomo 最多重试三次。可分别查看日志、停止或手动重试。
-- Mihomo 每秒流量记账，按域名、节点、TCP/UDP 查询；SQLite 每 5 秒提交，采集故障不影响转发。见 [流量统计](docs/usage.md)。
-- 网关代码、配置与运行数据分离，策略文件和规则集独立部署；部署先验证，再切换，已有部署失败时回退。
-- GPG 加密状态备份，恢复订阅缓存、地区数据库和节点选择。
-- 部署时同步管理端公钥文件；Hyper-V 首次创建也使用同一授权列表。
-- 可选 Tailscale 远程管理与 IPv4 退出节点；Linux 服务独立于网关进程，Windows 可提供独立修复入口。远程流量可以复用同一公司 VPN、DNS 和 Clash 分流，默认关闭出口功能。见 [Tailscale 说明](docs/tailscale.md)。
+- **单实例全复用**：单一 Mihomo 同时提供局域网 `:7893` TPROXY 透明代理与本机 `127.0.0.1:7897` 混合代理；移除全局 `interface-name` 硬绑定，本机访问内网域名自动经内核路由进入 `vpn0`。
+- **公司 VPN 安全与掉电自愈**：OpenConnect 自动采纳下发的 IPv4 split-tunnel 网段与 DNS（拒绝意外全隧道）；发起认证前先做服务端 `:443` TCP 探活——光猫掉电重启或宽带中断期间不空耗 4 次密码/TOTP 认证预算，宽带恢复后自动重连。
+- **全向防泄漏与入站防护**：`nftables` 同时挂载 `input_guard`（拒绝来自 `vpn0` 公司网的主动入站探测，保护 `:9090` 面板与声明的 `lan_service_ports`）、`forward_guard`（含 `vpn0` 双向 TCP MSS 钳制防大包卡死）与 `output_guard`（防宿主机自身断 VPN 时向光猫泄漏私网流量）。
+- **配置同源与离线自治**：用户态 `yadm`/`pass` 作为规则集与加密凭据源，部署时单向暂存并经 `mihomo -t` 离线校验后原子切换至 `/opt/home-gateway`（失败自动回滚）；断电重启无需人工登录或解锁 GPG 即可 100% 自启动。
+- **闪存友好与流量记账**：每秒心跳与控制触发文件置于内存 `/run/home-gateway`（`tmpfs`），SQLite 流量账本采用 WAL `synchronous=NORMAL` 低磨损刷盘。详见 [流量统计](docs/usage.md)。
+- **无版本锁死的 Tailscale 兼容**：支持系统 `apt` 正常升级 Tailscale，`prepare` 幂等维护 `nftables` 模式与 `src_valid_mark=0` 只读挂载隔离，主守护进程后台线程自动跟随 `tailscale set --advertise-exit-node=true|false` 同步公司网段。详见 [Tailscale 说明](docs/tailscale.md)。
 
-## 内容放在哪里
+## 目录与配置边界
 
-| 内容 | 位置 | Git 管理 |
+| 内容 | 位置 | 说明 |
 |---|---|---|
-| 网关逻辑、宿主机脚本、管理工具、示例 | 本仓库 | 公开 |
-| 目标地址、平台参数、VPN 服务端/用户名、凭据引用 | 默认 pass 的 `home-gateway/deployment`、`vpn/profiles` | 加密文件可由私有 yadm 跟踪 |
-| 订阅 URL、面板密钥、VPN 密码、TOTP 种子 | pass 的独立条目；可复用已有 VPN 凭据 | 加密文件可由私有 yadm 跟踪 |
-| 自动生成的管理缓存 | 操作机 `~/.config/home-gateway/deployment.json` | 本地生成，不跟踪 |
-| SSH 登录公钥列表 | 操作机 `connection.AuthorizedKeysFile` 指定的文件 | 可由私有 yadm 跟踪 |
-| 渲染后的配置和密码 | 网关 `/opt/home-gateway/config` | 不进入公开仓库 |
-| 分流策略目录（由策略源按主机选出） | 网关 `/opt/home-gateway/config/policy/` | 源文件由私有 yadm/策略流程管理；部署快照随加密备份 |
-| 订阅缓存、数据库、面板选择、日志 | 网关 `/opt/home-gateway/data` | 加密备份；日志不备份 |
-| SSH/GPG 私钥、VM 磁盘、加密备份 | 操作机独立存储 | 不进入 Git |
-| Tailscale 安装与兼容逻辑、固定版本 | 本仓库 `hosts/`、管理工具 | 公开 |
-| Tailscale 设备身份、账号与到期策略 | 各主机本地状态与 Tailscale 管理台 | 不进入 Git；重建时重新登录 |
+| 网关核心包、薄 CLI `gatewayctl`、示例 | 本仓库 | 公开源码 |
+| 部署参数、VPN 服务端/账号与凭据引用 | `pass` 的 `home-gateway/deployment`、`vpn/profiles` | 加密保存在私有 `password-store` |
+| 订阅 URL、面板密钥、VPN 密码与 TOTP 种子 | `pass` 独立加密条目 | 仅在 `./gatewayctl deploy` 用户态读取 |
+| 分流策略源（`policy.yaml` + `rules/*.list`） | 操作用户 `~/.config/net-policy/gateway` | 部署时打包为 `/opt/home-gateway/config/policy/` |
+| 持久运行态（配置、订阅缓存、Geo 库、SQLite） | `/opt/home-gateway/{config,data}`（`0700 root:root`） | 开机离线自启，支持 GPG 加密快照备份与恢复 |
+| 瞬态心跳与组件控制文件 | `/run/home-gateway`（内存 `tmpfs`） | 零闪存元数据磨损 |
 
-网关不需要安装 yadm、pass、个人 shell 配置或 GPG 私钥。管理端只需相关的加密条目与 SSH/GPG 密钥，无需整个私有 yadm checkout，也无需 `home-gateway` class。部署时解密必要数据，通过 SSH 发送最小运行配置；之后网关可以独立重启。平台参数不会进入网关运行配置。
+## 快速部署
 
-## 部署
+宿主机需运行 Ubuntu 24.04 或 26.04 `amd64`（详见 [宿主机准备与网络配置](docs/hosts.md)）：
 
-操作机需要 Python 3.12+、PyYAML、SSH、GPG 和 pass。Windows 使用 WSL 运行共享工具，Hyper-V 管理使用 PowerShell；Linux 操作机直接运行 Python 工具。网关目标支持 Ubuntu 24.04 或 26.04 amd64，使用 systemd、systemd-resolved、Mihomo、OpenConnect 和 TUN。WSL 与 Docker Desktop 不作为网关目标；Docker 可以作为网关主机上的独立工作负载使用，但不参与网关运行。
-
-1. 按网关目标选择 [Hyper-V 配置示例](examples/deployment.example.json) 或 [Linux 配置示例](examples/deployment.linux.example.json)，用 `pass insert --multiline home-gateway/deployment` 保存 JSON。将 [VPN profile 示例](examples/vpn-profiles.example.json) 保存为 `vpn/profiles`。网卡名称填写目标的实际接口。
-2. 在 pass 中保存示例引用的凭据。SSH 默认使用管理端的 `~/.ssh/home-gateway_ed25519` 与 `~/.ssh/home-gateway_known_hosts`；通过可信渠道核验网关的 SSH 主机密钥。Windows 默认使用系统默认 WSL，WSL 可复用 Windows 的 SSH 文件；通常无需填写管理端平台配置。
-3. 按 [策略文件](docs/policy.md) 准备 `runtime.policy` 角色映射，并把 yadm 为网关主机选出的策略目录路径写入部署条目的 `policy_dir`。策略是必需输入。
-4. 下载并验证版本固定的公开组件：
+1. 参考 [examples/deployment.json](examples/deployment.json) 与 [examples/vpn-profiles.example.json](examples/vpn-profiles.example.json) 在 `pass` 中保存部署配置与凭据，并准备好 `policy_dir`（详见 [分流策略](docs/policy.md)）。
+2. 参考 `examples/` 固化有线网卡 `lan0` 静态 IPv4（开启 `ignore-carrier: true` 并关闭上联 IPv6 RA），确保系统仅 `lan0` 持有默认路由。
+3. 预拉取并校验 Mihomo、MetaCubeXD 与离线 GeoIP/GeoSite 库：
 
    ```sh
    python3 tools/fetch-artifacts.py
-   # 必要时增加 --proxy http://127.0.0.1:7897
+   # 裸机首次引导可传 --proxy http://<临时代理>
    ```
 
-5. 准备网关目标，检查结果只包含主机条件，不解密 VPN 或订阅凭据：
+4. 以普通用户在仓库目录检查并初始化宿主机环境：
 
    ```sh
-   python3 tools/prepare-host.py          # 检查，不修改系统网络配置
-   python3 tools/prepare-host.py --apply  # 显式安装依赖、配置转发
+   ./gatewayctl prepare          # 只读检查系统依赖、防火墙、休眠屏蔽与环路风险
+   ./gatewayctl prepare --apply  # 显式安装依赖、写入 sysctl/drop-in 并屏蔽系统休眠
    ```
 
-   Windows 对应 `./Prepare-Host.ps1` 与 `./Prepare-Host.ps1 -Apply`。首次读取部署条目；生成管理缓存后，日常维护可不解锁 GPG。已准备完成时再次运行是空操作。
-
-6. 预检代码、策略与配置后部署：
+5. 预检并原子部署（有旧机备份时推荐用 `--restore` 全离线一步到位）：
 
    ```sh
-   python3 tools/deploy.py --validate-only
-   python3 tools/deploy.py
+   ./gatewayctl deploy --validate-only
+   ./gatewayctl deploy
+   # 或从加密快照恢复订阅缓存、Geo 库与节点选择：
+   ./gatewayctl deploy --restore /path/to/gateway-backup.tar.gz.gpg
    ```
 
-   Windows 对应 `./Deploy-Gateway.ps1 -ValidateOnly` 和 `./Deploy-Gateway.ps1`。
+## 日常使用（极薄 CLI，不重复包装系统命令）
 
-Hyper-V 新建 VM 时，在第 5 步前先运行 `Prepare-VM.ps1`，再以管理员身份运行 `Initialize-VM.ps1`。交换机创建可能短暂中断 Windows 网络；工具记录原始网络并带有恢复看门狗。原来的顶层命令保留，具体实现位于 `hosts/hyperv/`。v0.2 的顶层 `hyperv` 配置继续兼容，无需修改旧私有文件。
-
-Linux 原生部署先安装 Ubuntu、设置持久静态 IPv4 和上级默认网关、启用 SSH 与 systemd-resolved，再从操作机运行上述命令。初始化不远程改 IP 或接线，避免在部署期间失去管理连接。网关需要独占自己的 nftables 表和策略路由；存在 UFW、firewalld、nftables.service 或无关的防火墙表时，工具拒绝自动初始化。Docker 工作负载可以保留，其常见的 iptables-nft 表不会被当作冲突；其他自定义网络规则仍需先人工处理。详见 [平台部署说明](docs/hosts.md)。
-
-地址应在上级 DHCP 池之外；下游路由器的网关/DNS 需要手动指向网关目标。完成验证后再调整下游路由器。
-
-## 日常使用
-
-日常排查直接 SSH 到网关，不需要在操作机下载仓库、安装 Python、解锁 pass：
+部署后 `/usr/local/bin/gatewayctl` 软链指向 `/opt/home-gateway/gatewayctl`：
 
 ```sh
-ssh gateway@<网关-IP>
-gatewayctl status          # 组件状态、重试等待、实际路由与 DNS 状态
-gatewayctl check           # 普通网络、代理和配置的内网站点连通性
-gatewayctl logs-vpn
-gatewayctl retry-vpn
-gatewayctl stop-vpn        # 停止 VPN 并暂停自动重试
-gatewayctl logs-system     # 网关服务日志，代理停止时也可使用
-gatewayctl usage-status    # 采集状态、最后提交和数据库大小
-gatewayctl usage --since 1h --group-by host --proxy-only
+gatewayctl status                        # 组件状态、TPROXY 路由、分流 DNS 与采集健康度
+gatewayctl check                         # 直连、:7897 代理与公司内网站点真实连通性探测
+gatewayctl ctl logs vpn --lines 100      # 查看子进程日志（vpn / clash / usage）
+gatewayctl ctl retry vpn                 # 手动重置重试预算并重连
+gatewayctl ctl stop vpn                  # 停止组件并暂停自动重试
+gatewayctl update-subscription           # 立即刷新订阅并热重载 Mihomo
+gatewayctl usage --since 1h --proxy-only # 查询 SQLite 流量统计报表
+./gatewayctl backup                      # 导出 GPG 加密状态备份（在普通用户下执行）
 ```
 
-`gatewayctl` 的诊断和组件控制逻辑位于网关安装目录；宿主机入口负责权限、主机服务控制和诊断转发。Windows 通过 SSH 使用同一入口。`status --json`、`check --json` 可用于机器读取。公司站点探测使用部署配置中的 `runtime.diagnostics.corporate_url`，也可临时传入 `gatewayctl check --corporate-url https://<内网地址>/`；401/403 表示站点可达但需要应用授权。
-
-VPN 默认断线后最多自动重连 3 次，间隔 15、30、60 秒；连续稳定连接 10 分钟后恢复预算，连续失败则停止。停止和重试可单独操作 VPN，Mihomo 的重试策略独立。
-
-Linux / WSL 操作机：
+系统服务启停、系统级日志与 Tailscale 直接使用 Linux 原生命令：
 
 ```sh
-python3 tools/gateway.py status
-python3 tools/gateway.py logs-vpn
-python3 tools/gateway.py retry-vpn
-python3 tools/gateway.py update-subscription
-python3 tools/gateway.py dashboard  # 前台 SSH 转发，Ctrl+C 关闭
+sudo systemctl restart home-gateway
+sudo journalctl -u home-gateway -n 100 --no-pager
+tailscale status
+sudo tailscale set --advertise-exit-node=true   # 开启退出节点（主守护进程自动跟随发布 VPN 网段）
 ```
 
-Windows 的便捷入口使用同一套维护动作；面板入口额外处理 Windows 剪贴板和浏览器：
+网页面板默认通过 `http://<网关-IP>:9090/ui/`（或 `<Tailscale-IP>:9090/ui/`）访问并验证密钥。
 
-```powershell
-./Gateway.ps1 status
-./Gateway.ps1 logs-vpn
-./Gateway.ps1 retry-vpn
-./Gateway.ps1 logs-clash
-./Gateway.ps1 retry-clash
-./Gateway.ps1 update-subscription
-./Dashboard.ps1             # 建立本机 SSH 转发并复制面板密钥
-./Dashboard.ps1 copy-key
-```
+更多文档：[组件与故障边界](docs/architecture.md) · [宿主机与网络设置](docs/hosts.md) · [分流策略](docs/policy.md) · [持久化与备份恢复](docs/persistence.md) · [流量统计](docs/usage.md) · [Tailscale 说明](docs/tailscale.md)。
 
-局域网直接打开 `http://<网关-IP>:9090/ui/`。API 根路径返回 `Unauthorized` 是正常的；在面板中填写密钥。Linux 操作机可用 `pass -c <面板凭据项目>` 复制密钥。节点选择在面板里调整；分组和节点来自上游订阅，分流规则由已部署的策略文件提供。用 `pass edit home-gateway/deployment` 修改配置，重新部署后生效；订阅本身仍由网关定时刷新。
-
-维护与恢复：[docs/persistence.md](docs/persistence.md)。组件与故障边界：[docs/architecture.md](docs/architecture.md)。分流策略文件与角色映射：[docs/policy.md](docs/policy.md)。第三方许可：[THIRD_PARTY.md](THIRD_PARTY.md)。
-
-Windows 有线网络故障可运行 `./Host-Network.ps1` 导出检查报告；提前以管理员身份运行 `./Host-Network.ps1 -EnableLogging` 开启有大小上限的 DHCP 详细日志，故障后拿回主机仍可查看。详见 [平台部署说明](docs/hosts.md)。
-
-## 验证与限制
+## 单测验证
 
 ```sh
-python3 -m unittest discover -s tests -v
+/usr/bin/python3 -m unittest discover -s tests -v
 ```
-
-当前实现使用宿主机原生运行。代理、VPN、分流 DNS、节点选择和订阅失败回退的验证覆盖已有功能；宿主机原生模式已覆盖配置组合、部署事务与主机准备的自动化测试，尚未在独立物理 Linux 主机上完成安装验证。KVM 自动创建、ARM 和其他发行版暂未实现。Mihomo 二进制、面板和 Ubuntu cloud image 使用固定版本或摘要；宿主机 apt 安装的包随软件源更新。
-
-组件退出时普通直连可继续工作，公司网段不会在 VPN 断开时转向公网；整台 Linux 主机、Windows 主机或 VM 失效没有外部设备自动接管，需要把下游路由器的网关/DNS 改回上级网关。备份工具要求运行中的控制器可访问，以一致地记录节点选择。

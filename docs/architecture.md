@@ -1,30 +1,25 @@
 # 组件与故障边界
 
-Ubuntu 网关内的基础转发、DNS、网关监督程序和订阅刷新分别由 systemd 管理。它可以运行在 Hyper-V VM 或 Ubuntu 主机上；网关核心与持久化格式相同。
+Ubuntu 宿主机上的基础防火墙、网关主守护进程与每日订阅刷新收敛为 **3 个 `systemd` 系统单元**：
 
-| 组件 | 职责 | 持久化 |
+| 单元 / 入口 | 职责 | 状态位置 |
 |---|---|---|
-| `home-gateway-base` | nftables NAT、公司网段防止错误转发、DNS 监听 | 配置；规则开机重建 |
-| `home-gateway-dns` | 把 VPN 推送的 DNS/域名交给 systemd-resolved | 策略现场；重连重新下发 |
-| `home-gateway` | 宿主机上的监督进程，负责 Mihomo、OpenConnect 和采集 | 配置与独立数据目录 |
-| `home-gateway-subscription.timer` | 每日刷新完整订阅 | 上次有效订阅与状态 |
-| MetaCubeXD | 网页面板 | 浏览器登录信息；选择保存在 Mihomo |
-| 网关安装内的 `gatewayctl` | SSH 后本地诊断、连通性探测与组件控制 | 读取网关状态与日志；无需操作机配置 |
-| 共享 Python 工具 | SSH 部署、备份、诊断与有限重试 | 操作机配置与 SSH 身份 |
-| `hosts/hyperv` / `hosts/linux` | VM 创建与恢复 / Ubuntu 宿主机准备 | 平台参数；主机初始化记录 |
+| `home-gateway-base.service` | 开机 `oneshot` 建立 NAT、`input`/`forward`/`output` 防火墙、`vpn0` MSS 钳制与 `systemd-resolved` 监听 | 规则开机重建 |
+| `home-gateway.service` | 运行 `gateway.daemon`：监督 Mihomo、OpenConnect、Usage 子进程，执行 5s 策略路由自愈、15s `systemd-resolved` 分流 DNS 自愈及后台 Tailscale 出口网段同步 | 持久数据在 `/opt/home-gateway/data`，每秒心跳与控制触发在内存 `/run/home-gateway` |
+| `home-gateway-subscription.timer` | 每日刷新完整订阅、离线 `mihomo -t` 校验并热重载 Mihomo | `/opt/home-gateway/data/subscription/` |
+| `gatewayctl` | 8 个薄子命令：用户态 `prepare`/`deploy`/`backup` + 运行态 `status`/`check`/`ctl`/`update-subscription`/`usage` | 用户态通过内存管道向 `sudo` 单向投递，root 不直读用户家目录 |
 
-Mihomo 关闭自身 TUN 和 DNS，由 nftables 透明转发及主机 DNS 统一处理。VPN 获得的网段和 DNS 地址优先排除代理，交由 Linux 路由；VPN 退出后保留已知公司网段的转发限制。IPv6 没有实现。
+## 路由与防泄漏边界
 
-透明代理还依赖 fwmark 路由规则及表 17001 的本地路由。监督程序每 5 秒核验并补回缺失项，正常时不改规则、不重连 VPN；`status` 的 `proxy_routing.ready` 单独检查内核中的实际规则。同优先级存在其他规则时明确报错，避免把冲突误报为正常。
+- **单实例复用**：Mihomo 关闭自身 TUN 与 DNS，不硬绑定全局 `interface-name`。局域网及可选 Tailscale Exit 流量经 `nftables prerouting` TPROXY（`:7893`，标记 `0x7001`，策略路由表 `17001`）进入 Mihomo；本机终端及用户态服务通过 `127.0.0.1:7897` 复用同一实例，命中 `DIRECT` 的内网域名按内核路由表自动进入 `vpn0`。
+- **三向防火墙守护（`home_gateway_base`）**：
+  - `input_guard`：对 `vpn0` 仅放行 `established,related` 回包与必要 ICMP 差错报文，拒绝一切来自公司 VPN 侧的主动新建入站连接；对受管端口（`:9090` 及配置的 `network.lan_service_ports`）仅放行 `lo`、非 `vpn0` 的 `@clients` 与 `tailscale0`。
+  - `forward_guard`：对进出 `vpn0` 的 SYN 报文双向执行 `rt mtu` TCP MSS 钳制消除 PMTU 大包黑洞；在 VPN 断开时拒绝 `@clients`（及可选 Tailscale Exit 客户端）发往已缓存 `@corporate` 网段的流量。
+  - `output_guard`：在 VPN 断开时拒绝网关宿主机自身发往 `@corporate` 且出口非 `vpn0`/`lo` 的流量，防止本机请求泄漏至上游光猫。
+- **路由与 DNS 自愈**：安装时写入 `ManageForeignRoutingPolicyRules=no` 防止 `systemd-networkd` 清空外部策略路由，同时 `daemon` 每 5 秒核验并补回表 `17001` 规则；每 15 秒检查 `systemd-resolved` `MainPID`，若系统更新重启了 `systemd-resolved` 导致 `vpn0` 动态分流 DNS 丢失，自动重刷恢复。
 
-安装时配置 `ManageForeignRoutingPolicyRules=no`，让 systemd-networkd 保留网关管理的规则。否则自动更新重启网络服务时可能删除这些规则，导致进程正常但下游设备全部无法上网。该设置用于网关目标，安装时不主动重启网络服务。选项行为见 [systemd 255 文档](https://github.com/systemd/systemd/blob/v255/man/networkd.conf.xml)。
+## 掉电与断网自愈
 
-OpenConnect 采用有限自动重试：默认 `attempts=4` 包括初次连接及最多 3 次重连，间隔 15、30、60 秒。只有进程运行且 VPN 策略连续处于已连接状态 600 秒后，才恢复重试预算，因此正常的后续断线仍可自动恢复，连续连接失败则停止。`status` 显示尝试次数与剩余等待时间；`stop-vpn` 会停用自动重试，`retry-vpn` 恢复预算。已有配置显式设置 `attempts=1` 时仍保持一次连接，需修改部署条目后重新部署。
-
-OpenConnect 底层重连有时间上限；Mihomo 保持原来的三次尝试上限。整个监督程序异常退出时，systemd 也有三次上限。手动重试对应组件无需同时重启另一个组件。
-
-网关服务退出后透明转发规则被清理，基础 NAT/DNS 仍然运行。Windows 或 VM 退出、或原生 Linux 宿主机退出时基础转发也消失，单主机架构没有自动接管。这是当前方案的故障边界。
-
-平台适配与配置边界详见 [hosts.md](hosts.md)。初始化与日常部署分开，预检不会隐式安装依赖或改主机网络设置。
-
-参考上游的组件化和文件挂载方式：[Mihomo](https://github.com/MetaCubeX/mihomo)、[MetaCubeXD](https://github.com/MetaCubeX/metacubexd)、[OpenConnect](https://www.infradead.org/openconnect/)、[pass](https://www.passwordstore.org/)。本项目只添加家庭网关的路由、配置组合、有限重试和操作工具。
+- **光猫掉载不掉 IP**：配合 Netplan `ignore-carrier: true`，光猫或交换机断电重启期间 `lan0` 始终保留静态 IPv4 与默认路由，避免 `systemd-resolved` 和 Mihomo 监听失败崩溃。
+- **OpenConnect 认证预算保护**：默认最多尝试 4 次（间隔 15/30/60 秒，连续稳定 600 秒恢复预算）。每次拉起 `openconnect` 前先对 VPN 服务端 `:443` 做一次 3 秒 TCP 握手探活——光猫冷启动或宽带断网期间不启动进程、不扣减 4 次预算；仅当网络已通而认证失败时才消耗预算并停机防锁号。
+- **故障边界**：`home-gateway.service` 停止时 `ExecStopPost` 自动摘除 `home_gateway_proxy` TPROXY 表并清理 `vpn0` DNS 缓存，普通局域网直连仍可工作且 `@corporate` 防泄漏继续生效；整台宿主机关机时无外部设备自动接管，需启动宿主机或将下游路由器 WAN 临时指回上级光猫。

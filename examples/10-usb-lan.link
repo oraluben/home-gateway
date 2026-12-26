@@ -1,0 +1,9 @@
+# /etc/systemd/network/10-usb-lan.link
+# Pin the external USB Ethernet adapter to the logical name `lan0` by MAC address.
+# If replacing a failed USB NIC in the future, only update MACAddress below.
+[Match]
+MACAddress=aa:bb:cc:dd:ee:ff
+
+[Link]
+Name=lan0
+WakeOnLan=off

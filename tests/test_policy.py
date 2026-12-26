@@ -4,12 +4,11 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'image'))
-import configuration
+sys.path.insert(0, str(ROOT))
+from gateway import config as configuration
 
 
 class GatewayPolicyTests(unittest.TestCase):
@@ -17,9 +16,10 @@ class GatewayPolicyTests(unittest.TestCase):
         self.temporary = self.enterContext(tempfile.TemporaryDirectory())
         self.directory = pathlib.Path(self.temporary)
         self.config = {
-            'network': {'interface': 'eth0'},
+            'network': {'interface': 'lan0'},
             'subscription': {'enabled': True, 'required_groups': ['AI', 'Main']},
-            'mihomo': {'external-controller': '192.168.1.201:9090', 'secret': 'test-key', 'mode': 'rule'},
+            'mihomo': {'external-controller': '0.0.0.0:9090', 'secret': 'test-key',
+                       'mode': 'rule', 'interface-name': 'lan0'},
             'policy': {
                 'roles': {'internal-egress': 'DIRECT', 'ai-egress': 'AI', 'general-egress': 'Main'},
             },
@@ -58,7 +58,7 @@ class GatewayPolicyTests(unittest.TestCase):
     def render(self):
         return configuration.render_mihomo(self.config, self.subscription, policy=self.policy)
 
-    def test_policy_owns_rules_and_role_groups_while_subscription_supplies_nodes(self):
+    def test_policy_owns_rules_and_omits_interface_name_for_local_vpn_reuse(self):
         result = self.render()
         self.assertEqual(result['rules'], self.policy['rules'])
         self.assertNotIn('subscription-only', result.get('rule-providers', {}))
@@ -66,11 +66,11 @@ class GatewayPolicyTests(unittest.TestCase):
         groups = {group['name']: group for group in result['proxy-groups']}
         self.assertEqual(set(groups), {'AI', 'Main', 'internal-egress', 'ai-egress', 'general-egress'})
         self.assertEqual(groups['internal-egress'], {'name': 'internal-egress', 'type': 'select',
-                                                    'proxies': ['DIRECT']})
+                                                     'proxies': ['DIRECT']})
         self.assertEqual(groups['ai-egress']['proxies'], ['AI'])
         self.assertEqual(groups['general-egress']['proxies'], ['Main'])
         self.assertEqual([proxy['name'] for proxy in result['proxies']], ['US-1', 'HK-1'])
-        self.assertEqual(result['external-controller'], '192.168.1.201:9090')
+        self.assertEqual(result['external-controller'], '0.0.0.0:9090')
         self.assertEqual(result['secret'], 'test-key')
         self.assertEqual(result['tun'], {'enable': False})
         self.assertEqual(result['dns'], {'enable': False})
@@ -79,9 +79,17 @@ class GatewayPolicyTests(unittest.TestCase):
         self.assertEqual(result['bind-address'], '127.0.0.1')
         self.assertEqual(result['mixed-port'], 7897)
         self.assertEqual(result['tproxy-port'], 7893)
-        self.assertEqual(result['interface-name'], 'eth0')
+        self.assertNotIn('interface-name', result)
         self.assertEqual(result['mode'], 'rule')
         self.assertTrue(result['profile']['store-selected'])
+
+    def test_wildcard_or_lan_controller_requires_nonempty_secret(self):
+        config = copy.deepcopy(self.config)
+        config['mihomo']['secret'] = '  '
+        with self.assertRaisesRegex(ValueError, 'access key'):
+            configuration.render_mihomo(config, self.subscription, policy=self.policy)
+        self.assertEqual(configuration.controller_connect_host('0.0.0.0'), '127.0.0.1')
+        self.assertEqual(configuration.controller_connect_host('192.168.1.201'), '192.168.1.201')
 
     def test_policy_mode_does_not_require_subscription_rules(self):
         subscription = copy.deepcopy(self.subscription)
@@ -117,7 +125,7 @@ class GatewayPolicyTests(unittest.TestCase):
         (self.directory / 'policy/policy.yaml').write_text(yaml.safe_dump({
             'rules': ['RULE-SET,internal,internal-egress', 'MATCH,general-egress'],
             'rule-providers': {'internal': {'type': 'inline', 'behavior': 'classical',
-                                             'payload': ['DOMAIN-SUFFIX,internal.example']}},
+                                            'payload': ['DOMAIN-SUFFIX,internal.example']}},
         }))
         with patch.object(configuration, 'CONFIG', self.directory / 'gateway.yaml'):
             result = configuration.render_mihomo(self.config, self.subscription)
@@ -136,7 +144,7 @@ class GatewayPolicyTests(unittest.TestCase):
         (policy / 'policy.yaml').write_text(yaml.safe_dump({
             'rules': ['RULE-SET,internal,internal-egress', 'MATCH,general-egress'],
             'rule-providers': {'internal': {'type': 'file', 'behavior': 'classical',
-                                             'format': 'text', 'path': './rules/internal.list'}},
+                                            'format': 'text', 'path': './rules/internal.list'}},
         }))
         with patch.object(configuration, 'CONFIG', self.directory / 'gateway.yaml'):
             result = configuration.render_mihomo(self.config, self.subscription)
@@ -174,7 +182,7 @@ class GatewayPolicyTests(unittest.TestCase):
         policy = {
             'rules': ['RULE-SET,internal,internal-egress', 'MATCH,general-egress'],
             'rule-providers': {'internal': {'type': 'file', 'behavior': 'classical',
-                                             'format': 'text', 'path': './rules/internal.list'}},
+                                            'format': 'text', 'path': './rules/internal.list'}},
         }
         result = configuration.validate_policy(policy, self.config['policy']['roles'], self.directory)
         self.assertEqual(result['rule-providers']['internal']['path'],

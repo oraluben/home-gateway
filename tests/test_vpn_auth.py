@@ -7,12 +7,10 @@ import unittest
 from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
-sys.path.insert(0, str(ROOT / 'image'))
-import deploy
-from vpn_auth import openconnect_command, validate_totp
+sys.path.insert(0, str(ROOT))
+from gateway import deploy
+from gateway.config import openconnect_command, validate_totp
 
-# Public RFC 6238 test seed; not a deployed credential.
 SEED = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
 
 
@@ -86,6 +84,7 @@ class VpnAuthTests(unittest.TestCase):
             self.assertFalse(any(SEED in value or 'PASSWORD-VALUE' in value for value in command))
             self.assertIn('--non-inter', command)
             self.assertIn('--reconnect-timeout=30', command)
+            self.assertTrue(any(arg.endswith('vpn_hook.py') for arg in command))
             (root / 'token').unlink()
             with self.assertRaises(ValueError):
                 openconnect_command(vpn, root)

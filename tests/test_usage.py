@@ -8,10 +8,10 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'image'))
-import diagnostics
-import usage
-import usage_collect
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from gateway import config as _config
+from gateway import diagnostics, usage
 
 BASE = 1792800000000
 MONO = 1000000000000
@@ -34,8 +34,8 @@ class LedgerTests(unittest.TestCase):
 
     def sample(self, second, items=(), up=0, down=0, core='core-a', wall=None):
         return self.ledger.ingest({'connections': list(items), 'uploadTotal': up, 'downloadTotal': down},
-                                 core, BASE + int(second * 1000) if wall is None else wall,
-                                 MONO + int(second * 1000000000))
+                                  core, BASE + int(second * 1000) if wall is None else wall,
+                                  MONO + int(second * 1000000000))
 
     def total(self):
         self.ledger.flush()
@@ -45,10 +45,13 @@ class LedgerTests(unittest.TestCase):
         self.ledger.close()
         self.ledger = usage.Ledger(self.path)
 
-    def test_four_tables_and_private_database(self):
+    def test_four_tables_private_database_and_low_wear_wal_normal_sync(self):
         names = {row[0] for row in self.ledger.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertEqual(names, {'attribution', 'samples', 'usage', 'checkpoints'})
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.ledger.db.execute('PRAGMA journal_mode').fetchone()[0].lower(), 'wal')
+        # synchronous=NORMAL is 1 in SQLite PRAGMA encoding (FULL is 2)
+        self.assertEqual(self.ledger.db.execute('PRAGMA synchronous').fetchone()[0], 1)
 
     def test_initial_baseline_repeated_snapshot_and_long_connection(self):
         self.sample(0, [connection(up=1000, down=2000)], 1000, 2000)
@@ -96,7 +99,7 @@ class LedgerTests(unittest.TestCase):
         self.sample(0, [connection(up=100)], 100)
         self.ledger.flush()
         self.sample(1, [connection(up=200)], 200)
-        self.reopen()  # Simulate a process exit before flush.
+        self.reopen()
         self.sample(2, [connection(up=350)], 350)
         self.assertEqual(self.total(), (250, 0))
         self.reopen()
@@ -251,10 +254,10 @@ class LedgerTests(unittest.TestCase):
         self.sample(0)
         self.sample(1, [connection(up=100, born=0.1)], 100)
         self.ledger.flush()
-        with patch.object(diagnostics, 'DATA', pathlib.Path(self.directory)), \
-             patch.object(diagnostics, 'load_config', side_effect=AssertionError('No credentials needed')), \
+        with patch.object(_config, 'DATA', pathlib.Path(self.directory)), \
+             patch.object(_config, 'load_config', side_effect=AssertionError('No credentials needed')), \
              patch('sys.stdout', new_callable=io.StringIO) as output:
-            self.assertEqual(diagnostics.main(['usage', '--since', '1h', '--json']), 0)
+            self.assertEqual(diagnostics.run_usage(since='1h', as_json=True), 0)
         self.assertIn('observed', json.loads(output.getvalue()))
 
     def test_query_arguments_are_bounded_and_missing_database_does_not_create_file(self):
@@ -268,23 +271,23 @@ class LedgerTests(unittest.TestCase):
 
 
 class CollectorTests(unittest.TestCase):
-    def test_http_connection_is_reused_and_auth_is_not_in_url(self):
+    def test_http_connection_connects_to_loopback_when_controller_binds_wildcard(self):
         response = unittest.mock.Mock(status=200)
         response.read1.side_effect = [b'{"uploadTotal":0,"downloadTotal":0,"connections":null}', b'',
-                                     b'{"uploadTotal":1,"downloadTotal":2,"connections":[]}', b'']
-        with patch.object(usage_collect.http.client, 'HTTPConnection') as factory:
+                                      b'{"uploadTotal":1,"downloadTotal":2,"connections":[]}', b'']
+        with patch.object(usage.http.client, 'HTTPConnection') as factory:
             factory.return_value.getresponse.return_value = response
-            controller = usage_collect.Controller({'mihomo': {'external-controller': '127.0.0.1:9090', 'secret': 'PRIVATE'}})
+            controller = usage.Controller({'mihomo': {'external-controller': '0.0.0.0:9090', 'secret': 'PRIVATE'}})
             controller.snapshot()
             controller.snapshot()
-            self.assertEqual(factory.call_count, 1)
+            factory.assert_called_once_with('127.0.0.1', 9090, timeout=1.5)
             self.assertEqual(factory.return_value.request.call_args.args, ('GET', '/connections'))
             self.assertEqual(factory.return_value.request.call_args.kwargs['headers']['Authorization'], 'Bearer PRIVATE')
 
     def test_http_error_closes_connection_without_emitting_body(self):
-        with patch.object(usage_collect.http.client, 'HTTPConnection') as factory:
+        with patch.object(usage.http.client, 'HTTPConnection') as factory:
             factory.return_value.getresponse.return_value.status = 401
-            controller = usage_collect.Controller({'mihomo': {'external-controller': '127.0.0.1:9090'}})
+            controller = usage.Controller({'mihomo': {'external-controller': '127.0.0.1:9090'}})
             with self.assertRaises(OSError) as error:
                 controller.snapshot()
             self.assertEqual(str(error.exception), 'Controller HTTP 401')

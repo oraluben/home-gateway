@@ -1,0 +1,70 @@
+{
+  "network": {
+    "address": "192.168.1.201/24",
+    "gateway": "192.168.1.1",
+    "dns": [
+      "192.168.1.1",
+      "223.5.5.5"
+    ]
+  },
+  "vpn_profiles_pass": "vpn/profiles",
+  "vpn_profile": "vpn2",
+  "secrets": {
+    "subscription_url": "home-gateway/subscription-url",
+    "controller": "home-gateway/controller"
+  },
+  "policy_dir": "~/.config/net-policy/gateway",
+  "runtime": {
+    "network": {
+      "tailscale_exit": false,
+      "interface": "lan0",
+      "lan_service_ports": [],
+      "clients": [
+        "192.168.1.0/24",
+        "192.168.2.0/24"
+      ]
+    },
+    "clash": {
+      "enabled": true,
+      "attempts": 3
+    },
+    "vpn": {
+      "enabled": true,
+      "interface": "vpn0",
+      "attempts": 4,
+      "retry_delay_seconds": 15,
+      "retry_max_delay_seconds": 60,
+      "stable_reset_seconds": 600,
+      "reconnect_timeout": 30
+    },
+    "mihomo": {
+      "mode": "rule",
+      "external-controller": "0.0.0.0:9090",
+      "external-ui": "ui",
+      "unified-delay": true,
+      "profile": {
+        "store-selected": true
+      }
+    },
+    "subscription": {
+      "user_agent": "clash-verge",
+      "interval_seconds": 86400,
+      "enabled": true,
+      "required_groups": [
+        "AI",
+        "Main"
+      ],
+      "fallback_filters": {
+        "AI": "US|美国",
+        "Main": "HK|香港"
+      }
+    },
+    "policy": {
+      "roles": {
+        "internal-egress": "DIRECT",
+        "ai-egress": "AI",
+        "general-egress": "Main"
+      }
+    }
+  }
+}

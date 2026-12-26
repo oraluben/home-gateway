@@ -1,73 +1,45 @@
-# 持久化与恢复
+# 持久化、备份与首次装机恢复
 
-## 私有配置
+## 私有配置与权限分离
 
-完整部署 JSON 默认存于 pass 的 `home-gateway/deployment`，包含目标网络、`host.backend` 与对应参数、VPN profile 名称、凭据引用和网关覆盖设置。共享的 `vpn/profiles` 存放服务端、用户名和密码条目名称。部署工具直接解密这些条目；个人 `vpn`/`vpn2` 辅助脚本也可读取相同 profile，复用原来的密码条目。
+部署配置默认保存在当前维护用户的 `pass`（`~/.password-store`）中：
 
-pass 支持多行 JSON。初始化用 `pass insert --multiline home-gateway/deployment` 和 `pass insert --multiline vpn/profiles`；修改用 `pass edit <条目>`。配置只针对网关目标；管理端不需要 class 或按操作系统区分的私有文件。[pass 文档](https://www.passwordstore.org/)。
+- `home-gateway/deployment`：目标网络、VPN profile 名称、凭据引用与 `runtime` 参数（见 [examples/deployment.json](../examples/deployment.json)；向后兼容忽略旧条目中的 `connection`/`host` 字段）。
+- `vpn/profiles`：共享 VPN 服务端地址、用户名及密码/TOTP 条目名（见 [examples/vpn-profiles.example.json](../examples/vpn-profiles.example.json)）。
+- `policy_dir`：指向 `yadm` 为网关选出的策略目录（如 `~/.config/net-policy/gateway`）。
 
-私有 Git/yadm 只需跟踪所需的 `.password-store/**/*.gpg` 与 `.gpg-id`，不跟踪明文部署配置或生成的管理缓存。迁移到另一台管理机可以仅带上这些加密文件和相应 SSH/GPG 密钥，无需同步其余 dotfiles。工具尊重 `PASSWORD_STORE_DIR`；默认使用 `~/.password-store`。收件人列表决定谁能解密，加密文件和私人网络信息仍应留在私有仓库。
+**权限边界**：`./gatewayctl prepare`、`./gatewayctl deploy`、`./gatewayctl backup` **必须以普通用户运行**（直接加 `sudo` 会被拒绝，防止误读 `/root/.password-store`）。用户态解密凭据并打包策略目录后，仅通过进程内存管道交给 `sudo /usr/bin/python3` 写入 `/opt/home-gateway/config/`（目录 `0700`，文件 `0600`）。部署完成后，网关系统服务开机自启完全独立于用户家目录、`yadm` 与 GPG 解锁状态。
 
-操作机部署配置的 `policy_dir` 指向 yadm 为网关主机选出的策略目录；部署工具把它送入目标 `/opt/home-gateway/config/policy/`。策略源仍是 yadm，网关运行时不读取 yadm、pass 或 GPG。策略是必需输入，订阅只提供节点和代理分组。
+## 离线组件与全新设备 Day-0 引导
 
-成功部署后，工具生成本地 `~/.config/home-gateway/deployment.json`，仅包含地址、SSH/虚拟机参数、接口/控制器地址以及部署 pass 条目的名称。状态、日志、重试等维护动作可用这个缓存，不要求再次解锁 GPG。部署总是重新读取 pass，成功后刷新缓存。Windows 首次使用时自动生成缓存；Linux/WSL 也可运行 `python3 tools/config.py --write-operator ~/.config/home-gateway/deployment.json`。缓存不包含 VPN 服务端/用户名、订阅 URL、密码或 API 密钥，无需手写或提交 Git。
+`gateway/policy.yaml` 通常包含 `GEOSITE,cn` 与 `GEOIP,CN`。为防止全新机器首次执行 `mihomo -t` 时在无代理 `root` 环境下直连 GitHub 超时失败，`tools/fetch-artifacts.py` 会一并预下载并校验：
 
-多个网关可以分别保存 pass 条目，用 `--config pass:<条目>` 选择。旧的明文 JSON 文件与 `vpn_profiles_file` 仍兼容，但新部署无需创建它们。Linux SSH 默认读取 `~/.ssh/home-gateway_ed25519` 与 `~/.ssh/home-gateway_known_hosts`；WSL 未配置自身密钥时可复用 Windows 的对应文件。特殊传输路径仍支持显式覆盖，参见 [平台说明](hosts.md)。
+- `artifacts/mihomo`（固定版本与 SHA256）
+- `artifacts/dashboard.tgz`（MetaCubeXD 固定版本与 SHA256）
+- `artifacts/geosite.dat` 与 `artifacts/Country.mmdb`（校验上游 SHA256）
 
-部署把最小配置渲染成 `/opt/home-gateway/config/gateway.yaml`，密码放在 `config/secrets/vpn-password`，目录权限为 0700，文件为 0600。策略目录固定为 `config/policy/`。运行状态写入 `data/`。
+在全新设备上首次部署时支持两条路径：
 
-密码库更新不会主动改动运行中的 VM；重新部署后生效。订阅则由 VM 每日直接刷新，不需要操作机在线。
-
-### SSH 公钥
-
-`connection.AuthorizedKeysFile` 可指定管理端公钥文件，例如 `~/.ssh/authorized_keys`，也可以指向 yadm 管理的文件。`~` 按运行部署工具的管理端展开；Windows 的部署工具在 WSL 中读取文件。配置只保存路径，每次部署读取最新内容，首次 Hyper-V cloud-init 使用同一份列表。不配置此字段时，普通部署不会修改目标 SSH 授权。
-
-启用后，指定文件与 `connection.PublicKey` 中的管理公钥共同构成目标账号的完整授权列表；部署会替换该账号的 `authorized_keys`，因此增删公钥后重新部署即可生效，管理公钥始终保留。只支持普通公钥行、空行与注释，不支持 `command=` 等授权选项。文件缺失、为空或格式错误时部署失败；不会默默退回旧列表。
-
-公钥通过 SSH 作为部署输入传递，保存在目标账号的 `~/.ssh/authorized_keys`，权限 0600；不进入网关运行配置。预检验证公钥与目标账号，不修改授权。正式部署在网关恢复后原子更新，旧文件保存在部署回滚目录的 `ssh/authorized_keys`；不重启 SSH 或虚拟机。重建所需的授权列表以管理端来源为准，不依赖运行状态备份。SSH 私钥仍留在各自设备。
-
-### TOTP
-
-在共享 profile 中增加 `token: {"mode": "totp", "encoding": "base32", "credential": "vpn/vpn1-totp"}`。pass 条目保存长期令牌种子；`encoding: base32` 允许原始 Base32 内容，部署会添加 OpenConnect 要求的 `base32:` 前缀。已经带此前缀的内容也兼容；不指定 encoding 时还支持 OpenConnect 的十六进制种子格式。不要保存短期六位验证码。[OpenConnect 令牌文档](https://www.infradead.org/openconnect/token.html)。
-
-需要密码加 TOTP 的 profile 保留 `credential`；仅需令牌时可以省略密码引用。只有选中的 profile 会被解密、渲染。网关使用 `config/secrets/vpn-token`（相对配置目录）与 `--token-secret=@.../config/secrets/vpn-token`；密码继续经标准输入传递。种子不出现在进程参数、运行状态或安装包中。部署预检检查文件及格式，不向 VPN 服务端登录。失败仍遵循有限重试设置。
-
-TOTP 文件只读，无需维护计数器；网关必须保持准确的系统时间。切换 profile 时修改部署条目的 `vpn_profile` 后重新部署。当前不支持 HOTP/RSA/PIN 认证流程；HOTP 需要额外的计数器持久化，不能套用只读文件方案。同一令牌在多个设备上的登录限制由服务端决定。
+1. **有加密备份（推荐，零外网依赖）**：
+   ```sh
+   ./gatewayctl deploy --restore /path/to/gateway-backup.tar.gz.gpg --validate-only
+   ./gatewayctl deploy --restore /path/to/gateway-backup.tar.gz.gpg
+   ```
+   离线恢复订阅缓存 `current.yaml`、Geo 库及面板节点选择，同时以当前 `pass` 配置和 `policy_dir` 为准。
+2. **全新起步无备份**：
+   ```sh
+   python3 tools/fetch-artifacts.py --proxy http://<临时代理>
+   ./gatewayctl deploy --bootstrap-proxy http://<临时代理>
+   ```
+   首次借用临时代理拉取第一份订阅，网关启动后每日定时刷新自动复用本机 `127.0.0.1:7897`。
 
 ## 状态备份
 
-在 WSL/Linux 操作机运行：
+在普通用户下执行：
 
 ```sh
-python3 tools/backup.py create
-python3 tools/backup.py verify --file ~/.local/state/home-gateway/backups/gateway-YYYYMMDD-HHMMSS.tar.gz.gpg
+./gatewayctl backup
+./gatewayctl backup --verify ~/.local/state/home-gateway/backups/gateway-YYYYMMDD-HHMMSS.tar.gz.gpg
 ```
 
-备份默认加密给 password store 的收件人，也可重复传 `--recipient <fingerprint>` 指定。明文只经过进程内存和 SSH，不落在操作机磁盘。归档保存配置现场副本、策略文件与规则集、VPN 密码、已部署的 TOTP 文件、有效订阅、地区数据库和当前节点选择；不保存日志、临时状态文件或正在写入的数据库。未启用 profile 的令牌仍只在 pass 中。
-
-备份文件较大，不必提交 Git；复制到独立磁盘或已有备份服务。SSH 私钥和 GPG 私钥需要独立备份，公开源码与 yadm 无法替代它们。
-
-## 恢复
-
-在同一网关或重新准备的 Ubuntu 目标上恢复；Hyper-V 与 Linux 原生部署使用相同备份格式：
-
-```sh
-python3 tools/deploy.py --restore /path/to/gateway-backup.tar.gz.gpg --validate-only
-python3 tools/deploy.py --restore /path/to/gateway-backup.tar.gz.gpg
-```
-
-Windows 使用 `./Deploy-Gateway.ps1 -Restore <文件> -ValidateOnly` 预检，去掉 `-ValidateOnly` 应用。恢复仍以当前 pass 配置为准，备份中的配置副本用于核对历史；只应用缓存、地区数据和节点选择，策略文件继续由操作机部署。新代码及配置验证成功后才停止服务，已有部署的代码、配置与 UI 保存在目标的 `data/backups/deploy-*`，恢复检查失败则回退。
-
-全新 Hyper-V VM 先通过 `Prepare-VM.ps1` 与 `Initialize-VM.ps1` 准备；Linux 主机先安装系统并配置静态网络。核验目标的 SSH 主机密钥后更新 known_hosts，两种目标都先执行 `tools/prepare-host.py --apply` 再预检和恢复。目标首次准备和部署需要网络以安装系统依赖、下载 Mihomo/面板以及获取 VPN 订阅；之后日常运行不依赖操作机。
-
-VM VHDX 是独立的恢复材料，不能提交公开 Git。对于当前已经运行的 VM，无需为了目录整齐移动在线磁盘；记录磁盘实际位置，后续重建使用操作机 `~/.local/state/home-gateway/vm`。网关代码和配置由部署事务保存到目标的 `data/backups/deploy-*`，回滚不依赖额外的构建产物。组件版本变动需更新 `versions.json`。
-
-## 故障检查
-
-- 先检查 `python3 tools/gateway.py status`（Windows 为 `Gateway.ps1 status`），确认 DNS、VPN、透明代理和订阅最后成功时间。
-- VPN 断线后自动进行有限重试，耗尽预算后停止；看 `status` 的次数/等待时间和 `logs-vpn`，修复账号/线路后用 `retry-vpn` 恢复预算。部署配置可调整 `attempts`、`retry_delay_seconds`、`retry_max_delay_seconds`、`stable_reset_seconds`。
-- 代理失败看 `logs-clash`，修复后 `retry-clash`。
-- 订阅失败看 `logs-subscription`；上次有效配置继续运行，不需要重启 VPN。
-- VM 完全无法启动：把下游路由器 WAN 的网关和 DNS 改回上级网关，先恢复普通上网，再修复 VM。
-
-`Restore-HostNetwork.ps1` 用于创建 Hyper-V 外部交换机失败后的 Windows 网络恢复，不是下游路由器故障接管工具。
+快照默认按 `~/.password-store/.gpg-id` 的全部收件人 GPG 加密，明文仅经内存流转不落盘，包含渲染后的配置、策略快照、订阅缓存、Geo 数据库与当前 Mihomo 分组节点选择（不含日志、瞬态 `/run/home-gateway` 文件及正在写入的 `usage.sqlite3`）。
