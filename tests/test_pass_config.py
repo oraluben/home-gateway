@@ -55,6 +55,24 @@ class PassConfigTests(unittest.TestCase):
             deploy.load_deployment('pass:home-gateway/deployment')
         self.assertNotIn('PRIVATE-CONTENTS', str(error.exception))
 
+    def test_run_prepare_validates_sudo_on_tty_before_piping_stdin(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, bool(kwargs.get('capture_output'))))
+            if cmd == ['sudo', '-v']:
+                return type('R', (), {'returncode': 0})()
+            return type('R', (), {'returncode': 0, 'stdout': b'{"supported": true, "ready": true, "blockers": [], "changes": []}'})()
+
+        with patch.object(deploy, 'load_deployment', return_value=configuration()), \
+             patch('os.geteuid', return_value=1000), \
+             patch('subprocess.run', side_effect=fake_run):
+            report = deploy.run_prepare(ROOT)
+        self.assertTrue(report['ready'])
+        self.assertEqual(calls[0], (['sudo', '-v'], False))
+        self.assertEqual(calls[1][0][:3], ['sudo', '-n', '/usr/bin/python3'])
+        self.assertTrue(calls[1][1])
+
 
 if __name__ == '__main__':
     unittest.main()

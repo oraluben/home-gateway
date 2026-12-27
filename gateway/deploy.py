@@ -19,8 +19,10 @@ import yaml
 
 try:
     from . import config as _config
+    from . import subscription as _sub
 except ImportError:
     import config as _config
+    import subscription as _sub
 
 DEFAULT_CONFIG_PASS = 'home-gateway/deployment'
 PHASE = 'unpack'
@@ -312,6 +314,7 @@ WantedBy=multi-user.target
     (units_dir / 'home-gateway-subscription.service').write_text(f'''[Unit]
 Description=Refresh the gateway Clash subscription
 After=home-gateway.service network-online.target
+Requires=home-gateway.service
 
 [Service]
 Type=oneshot
@@ -339,7 +342,7 @@ WantedBy=timers.target
     _run_checked(['systemctl', 'daemon-reload'], project)
     _run_checked(['systemctl', 'enable', 'home-gateway-base', 'home-gateway'], project)
     if config.get('subscription', {}).get('enabled', False):
-        _run_checked(['systemctl', 'enable', '--now', 'home-gateway-subscription.timer'], project)
+        _run_checked(['systemctl', 'enable', 'home-gateway-subscription.timer'], project)
     else:
         subprocess.run(['systemctl', 'disable', '--now', 'home-gateway-subscription.timer'],
                        capture_output=True, timeout=30)
@@ -449,11 +452,17 @@ def root_apply(repo, bundle, validate_only=False, project=None):
         if config.get('subscription', {}).get('enabled', False):
             cache = candidate_data / 'subscription/current.yaml'
             if not cache.is_file():
-                from . import subscription as _sub
                 body = _sub.download(config['subscription'],
                                      bootstrap_proxy=bundle.get('bootstrap_proxy'))
                 write_private(cache, body)
                 restored.append('subscription/current.yaml')
+                now_iso = datetime.datetime.now().astimezone().isoformat()
+                write_private(candidate_data / 'subscription-status.json', json.dumps({
+                    'state': 'success', 'changed': True,
+                    'last_attempt': now_iso, 'last_success': now_iso,
+                    'sha256': hashlib.sha256(body).hexdigest(),
+                }, indent=2).encode())
+                restored.append('subscription-status.json')
             subscription_data = yaml.safe_load(cache.read_bytes())
         else:
             subscription_data = None
@@ -555,8 +564,9 @@ def root_apply(repo, bundle, validate_only=False, project=None):
                 raise RuntimeError('Gateway did not become healthy after deployment')
 
             if selected is not None:
-                from . import subscription as _sub
                 _sub.restore_selections(config, selected)
+            if config.get('subscription', {}).get('enabled', False):
+                _run_checked(['systemctl', 'start', 'home-gateway-subscription.timer'], project)
         except Exception:
             PHASE = 'rollback'
             subprocess.run(['systemctl', 'stop', 'home-gateway'], capture_output=True, timeout=45)
@@ -607,7 +617,6 @@ def re_uses_geo(generated_config, filename):
 
 def root_snapshot(project=None):
     project = pathlib.Path(project) if project is not None else _config.PROJECT
-    from . import subscription as _sub
     config = _config.load_config(project / 'config/gateway.yaml')
     choices = _sub.selections(config)
     names = ['config/gateway.yaml', 'config/secrets/vpn-password', 'config/secrets/vpn-token',
@@ -633,12 +642,18 @@ def root_snapshot(project=None):
     return stream.getvalue()
 
 
+def ensure_sudo():
+    if subprocess.run(['sudo', '-v']).returncode:
+        raise RuntimeError('Administrative authentication failed')
+
+
 def run_prepare(repo, config_path=None, apply=False):
     if os.geteuid() == 0:
         raise RuntimeError("Run './gatewayctl prepare' as your normal user, not via sudo")
     config = load_deployment(config_path)
+    ensure_sudo()
     script = pathlib.Path(repo).resolve() / 'gateway/prepare.py'
-    cmd = ['sudo', '/usr/bin/python3', str(script)] + (['--apply'] if apply else [])
+    cmd = ['sudo', '-n', '/usr/bin/python3', str(script)] + (['--apply'] if apply else [])
     result = subprocess.run(cmd, input=json.dumps(host_inputs(config)).encode(),
                             capture_output=True, timeout=600)
     try:
@@ -671,7 +686,8 @@ def run_deploy(repo, config_path=None, validate_only=False, restore_path=None, b
         bundle['bootstrap_proxy'] = bootstrap_proxy
     versions = json.loads((repo / 'versions.json').read_text())
     bundle['version'] = versions['version']
-    cmd = ['sudo', '/usr/bin/python3', str(repo / 'gateway/deploy.py'),
+    ensure_sudo()
+    cmd = ['sudo', '-n', '/usr/bin/python3', str(repo / 'gateway/deploy.py'),
            '--root-apply', '--repo', str(repo)]
     if validate_only:
         cmd.append('--validate-only')
@@ -690,9 +706,10 @@ def run_backup(repo, file_path=None, verify_path=None, recipients=None):
         return 0
     if os.geteuid() == 0:
         raise RuntimeError("Run './gatewayctl backup' as your normal user, not via sudo")
+    ensure_sudo()
     installed_script = _config.PROJECT / 'gateway/deploy.py'
     script = installed_script if installed_script.is_file() else pathlib.Path(repo).resolve() / 'gateway/deploy.py'
-    result = subprocess.run(['sudo', '/usr/bin/python3', str(script), '--root-snapshot'],
+    result = subprocess.run(['sudo', '-n', '/usr/bin/python3', str(script), '--root-snapshot'],
                             capture_output=True, timeout=90)
     if result.returncode:
         raise RuntimeError('Snapshot extraction failed; ensure the gateway controller is running')

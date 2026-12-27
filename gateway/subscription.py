@@ -2,10 +2,13 @@
 import datetime
 import fcntl
 import hashlib
+import http.client
 import json
 import pathlib
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import urllib.error
 import urllib.parse
@@ -29,18 +32,45 @@ def write(path, content):
     temporary.replace(path)
 
 
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+        if not infos:
+            raise OSError('No IPv4 address available for subscription host')
+        last_error = None
+        for family, socktype, proto, _, sockaddr in infos:
+            sock = socket.socket(family, socktype, proto)
+            try:
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(self.timeout)
+                sock.connect(sockaddr)
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+                return
+            except OSError as exc:
+                sock.close()
+                last_error = exc
+        raise last_error
+
+
+class _IPv4HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_IPv4HTTPSConnection, req, context=self._context)
+
+
 def download(source, bootstrap_proxy=None):
     errors = []
     if urllib.parse.urlsplit(source['url']).scheme != 'https':
         raise ValueError('The subscription URL must use HTTPS')
-    proxies = []
+    attempts = []
     if bootstrap_proxy:
-        proxies.append(bootstrap_proxy)
-    proxies.extend((None, 'http://127.0.0.1:7897'))
-    for proxy in proxies:
+        attempts.append((bootstrap_proxy, False))
+    attempts.extend(((None, True), (None, False), ('http://127.0.0.1:7897', False)))
+    for proxy, ipv4_only in attempts:
         try:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler(
-                {'https': proxy, 'http': proxy} if proxy else {}))
+            handlers = [urllib.request.ProxyHandler({'https': proxy, 'http': proxy} if proxy else {})]
+            if ipv4_only and not proxy:
+                handlers.append(_IPv4HTTPSHandler(context=ssl.create_default_context()))
+            opener = urllib.request.build_opener(*handlers)
             request = urllib.request.Request(source['url'], headers={
                 'User-Agent': source.get('user_agent', 'clash-verge')})
             with opener.open(request, timeout=15) as response:

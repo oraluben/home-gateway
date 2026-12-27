@@ -136,6 +136,37 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(command[command.index('-d') + 1], str(self.directory / 'mihomo'))
         self.assertTrue(command[command.index('-f') + 1].endswith('validate-subscription.yaml'))
 
+    def test_direct_download_tries_ipv4_first_before_dual_stack_and_local_proxy(self):
+        seen_handlers = []
+
+        class FakeResponse:
+            url = 'https://example.invalid/sub'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _limit):
+                return b'proxies: []\n'
+
+        class FakeOpener:
+            def open(self, _req, timeout=15):
+                if len(seen_handlers) == 1:
+                    return FakeResponse()
+                raise AssertionError('should succeed on first IPv4 direct attempt')
+
+        def fake_build_opener(*handlers):
+            seen_handlers.append(handlers)
+            return FakeOpener()
+
+        with patch.object(updater.urllib.request, 'build_opener', side_effect=fake_build_opener):
+            body = updater.download({'url': 'https://example.invalid/sub'})
+        self.assertEqual(body, b'proxies: []\n')
+        self.assertEqual(len(seen_handlers), 1)
+        self.assertTrue(any(isinstance(h, updater._IPv4HTTPSHandler) for h in seen_handlers[0]))
+
 
 if __name__ == '__main__':
     unittest.main()

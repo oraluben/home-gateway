@@ -186,6 +186,16 @@ class PersistenceTests(unittest.TestCase):
             self.assertFalse((project / 'config').exists())
             install_ui.assert_called_once()
 
+    def test_deploy_script_runs_standalone_without_package_context(self):
+        import subprocess
+        res = subprocess.run([sys.executable, str(ROOT / 'gateway/deploy.py'), '--help'],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        probe = subprocess.run([sys.executable, '-c',
+                                'import deploy; assert callable(deploy._sub.download)'],
+                               cwd=str(ROOT / 'gateway'), capture_output=True, text=True)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -30,7 +30,7 @@ Restart=on-failure
 RestartSec=15s
 '''
 
-UPLINK_RA = '[Network]\nIPv6AcceptRA=yes\n\n[IPv6AcceptRA]\nUseDNS=no\nUseDomains=no\nDHCPv6Client=no\n'
+UPLINK_RA = '[Network]\nLinkLocalAddressing=ipv6\nIPv6AcceptRA=yes\n\n[IPv6AcceptRA]\nUseDNS=no\nUseDomains=no\nDHCPv6Client=no\n'
 APT = ['apt-get', '-o', 'Acquire::Retries=2', '-o', 'Acquire::http::Timeout=20',
        '-o', 'Acquire::https::Timeout=20']
 TAILSCALE_MARK_MASK = 0xff0000
