@@ -51,18 +51,23 @@
       "interval_seconds": 86400,
       "enabled": true,
       "required_groups": [
-        "AI",
         "Main"
       ],
       "fallback_filters": {
-        "AI": "US|美国",
         "Main": "HK|香港"
       }
     },
     "policy": {
       "roles": {
         "internal-egress": "DIRECT",
-        "ai-egress": "AI",
+        "ai-egress": {
+          "type": "fallback",
+          "filter": "(?i)AI|美国|\\bUS\\b",
+          "prefer": "(?i)AI",
+          "url": "https://www.gstatic.com/generate_204",
+          "interval": 120,
+          "timeout": 5000
+        },
         "general-egress": "Main"
       }
     }

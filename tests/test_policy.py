@@ -114,6 +114,34 @@ class GatewayPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'conflicts'):
             configuration.render_mihomo(self.config, subscription, policy=self.policy)
 
+    def test_fallback_role_filters_leaf_nodes_orders_preferred_first_and_rejects_empty(self):
+        subscription = copy.deepcopy(self.subscription)
+        subscription['proxies'] = [
+            {'name': name, 'type': 'http', 'server': '127.0.0.1', 'port': 1234}
+            for name in ('HK-1', 'US-1', 'US-2', 'US-Fast-AI')
+        ]
+        # Subscription group AI starts with HK-1; filtered fallback role must only pick matching leaf nodes
+        subscription['proxy-groups'][0]['proxies'] = ['HK-1', 'US-1', 'US-Fast-AI']
+        config = copy.deepcopy(self.config)
+        config['policy']['roles']['ai-egress'] = {
+            'type': 'fallback',
+            'filter': r'^US-',
+            'prefer': r'AI',
+            'url': 'https://www.gstatic.com/generate_204',
+            'interval': 120,
+            'timeout': 5000,
+        }
+        rendered = configuration.render_mihomo(config, subscription, policy=self.policy)
+        groups = {g['name']: g for g in rendered['proxy-groups']}
+        self.assertEqual(groups['ai-egress']['type'], 'fallback')
+        self.assertEqual(groups['ai-egress']['proxies'], ['US-Fast-AI', 'US-1', 'US-2'])
+        self.assertFalse(groups['ai-egress']['lazy'])
+
+        empty_cfg = copy.deepcopy(config)
+        empty_cfg['policy']['roles']['ai-egress'] = {'type': 'fallback', 'filter': '^NO_MATCH$'}
+        with self.assertRaisesRegex(ValueError, 'matched no subscription nodes'):
+            configuration.render_mihomo(empty_cfg, subscription, policy=self.policy)
+
     def test_policy_mode_rejects_policy_owned_runtime_sections(self):
         config = copy.deepcopy(self.config)
         config['mihomo']['rules'] = ['MATCH,DIRECT']

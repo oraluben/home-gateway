@@ -175,6 +175,64 @@ def load_policy(config):
     return validate_policy(body, _role_mapping(config), path.parent)
 
 
+def _build_role_group(role, target, mihomo, known_groups, known_proxies):
+    if not isinstance(role, str) or not role.strip():
+        raise ValueError('Gateway policy role names must be non-empty')
+    if role in known_groups or role in known_proxies:
+        raise ValueError('Gateway policy role conflicts with a subscription entry: ' + role)
+    if isinstance(target, str):
+        if not target or target == role:
+            raise ValueError('Gateway policy role has an invalid target: ' + role)
+        if target not in BUILTIN_TARGETS and target not in known_groups and target not in known_proxies:
+            raise ValueError('Gateway policy role targets an unknown subscription entry: ' + target)
+        return {'name': role, 'type': 'select', 'proxies': [target]}
+    if not isinstance(target, dict):
+        raise ValueError('Gateway policy role must map to a target string or group spec: ' + role)
+    allowed_keys = {'type', 'filter', 'exclude_filter', 'prefer', 'url', 'interval', 'timeout', 'tolerance'}
+    extra = sorted(set(target) - allowed_keys)
+    if extra:
+        raise ValueError('Unsupported gateway policy role option: ' + extra[0])
+    group_type = target.get('type', 'fallback')
+    if group_type not in ('fallback', 'url-test', 'select'):
+        raise ValueError('Unsupported gateway policy role group type: ' + str(group_type))
+    pattern = target.get('filter')
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise ValueError('Filtered gateway policy role requires a non-empty filter: ' + role)
+    exclude = target.get('exclude_filter')
+    prefer = target.get('prefer')
+    try:
+        include_re = re.compile(pattern)
+        exclude_re = re.compile(exclude) if exclude else None
+        prefer_re = re.compile(prefer) if prefer else None
+    except re.error:
+        raise ValueError('Invalid regular expression in gateway policy role: ' + role) from None
+    candidates = [proxy['name'] for proxy in mihomo.get('proxies', [])
+                  if isinstance(proxy, dict) and isinstance(proxy.get('name'), str)
+                  and include_re.search(proxy['name'])
+                  and not (exclude_re and exclude_re.search(proxy['name']))]
+    if not candidates:
+        raise ValueError('Gateway policy role matched no subscription nodes: ' + role)
+    if prefer_re:
+        candidates = ([n for n in candidates if prefer_re.search(n)]
+                      + [n for n in candidates if not prefer_re.search(n)])
+    group = {'name': role, 'type': group_type, 'proxies': candidates}
+    if group_type in ('fallback', 'url-test'):
+        url = target.get('url', 'https://www.gstatic.com/generate_204')
+        interval = target.get('interval', 120)
+        timeout = target.get('timeout', 5000)
+        if (not isinstance(url, str) or not url.startswith(('http://', 'https://'))
+                or type(interval) is not int or not 10 <= interval <= 3600
+                or type(timeout) is not int or not 500 <= timeout <= 30000):
+            raise ValueError('Invalid health-check settings on gateway policy role: ' + role)
+        group.update(url=url, interval=interval, timeout=timeout, lazy=False)
+        if group_type == 'url-test' and 'tolerance' in target:
+            tolerance = target['tolerance']
+            if type(tolerance) is not int or not 0 <= tolerance <= 2000:
+                raise ValueError('Invalid url-test tolerance on gateway policy role: ' + role)
+            group['tolerance'] = tolerance
+    return group
+
+
 def render_mihomo(config, subscription=None, policy=None):
     tailscale_exit_enabled(config)
     roles = _role_mapping(config)
@@ -203,17 +261,8 @@ def render_mihomo(config, subscription=None, policy=None):
                     if isinstance(group, dict)}
     known_proxies = {proxy.get('name') for proxy in mihomo.get('proxies', [])
                      if isinstance(proxy, dict)}
-    role_groups = []
-    for role, target in roles.items():
-        if not isinstance(role, str) or not role.strip():
-            raise ValueError('Gateway policy role names must be non-empty')
-        if not isinstance(target, str) or not target or target == role:
-            raise ValueError('Gateway policy role has an invalid target: ' + role)
-        if target not in BUILTIN_TARGETS and target not in known_groups and target not in known_proxies:
-            raise ValueError('Gateway policy role targets an unknown subscription entry: ' + target)
-        if role in known_groups or role in known_proxies:
-            raise ValueError('Gateway policy role conflicts with a subscription entry: ' + role)
-        role_groups.append({'name': role, 'type': 'select', 'proxies': [target]})
+    role_groups = [_build_role_group(role, target, mihomo, known_groups, known_proxies)
+                   for role, target in roles.items()]
     mihomo['proxy-groups'] = list(mihomo.get('proxy-groups', [])) + role_groups
     mihomo['rules'] = copy.deepcopy(policy['rules'])
     if policy.get('rule-providers'):

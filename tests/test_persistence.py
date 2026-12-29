@@ -8,6 +8,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -195,6 +196,81 @@ class PersistenceTests(unittest.TestCase):
                                 'import deploy; assert callable(deploy._sub.download)'],
                                cwd=str(ROOT / 'gateway'), capture_output=True, text=True)
         self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_policy_or_role_only_change_hot_reloads_mihomo_without_stopping_gateway(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            fake_repo = base / 'repo'
+            (fake_repo / 'gateway').mkdir(parents=True)
+            for path in (ROOT / 'gateway').glob('*.py'):
+                (fake_repo / 'gateway' / path.name).write_bytes(path.read_bytes())
+            (fake_repo / 'gatewayctl').write_bytes((ROOT / 'gatewayctl').read_bytes())
+            versions = {'version': '1.0.0',
+                        'mihomo': {'binary_sha256': hashlib.sha256(b'mihomo-bin').hexdigest()},
+                        'dashboard': {'sha256': hashlib.sha256(b'ui-tgz').hexdigest()}}
+            (fake_repo / 'versions.json').write_text(json.dumps(versions))
+            (fake_repo / 'artifacts').mkdir()
+            (fake_repo / 'artifacts/mihomo').write_bytes(b'mihomo-bin')
+            (fake_repo / 'artifacts/dashboard.tgz').write_bytes(b'ui-tgz')
+
+            project = base / 'opt-home-gateway'
+            project.mkdir(parents=True)
+            # Pre-populate installed gateway matching code/binaries/secrets/vpn/network
+            deploy.stage_from_repo(fake_repo, project)
+            runtime_cfg = {
+                'network': {'interface': 'lan0'},
+                'clash': {'enabled': True},
+                'vpn': {'enabled': True, 'interface': 'vpn0', 'server': 'vpn.invalid',
+                        'username': 'user', 'password_file': 'secrets/vpn-password'},
+                'subscription': {'enabled': False},
+                'mihomo': {'external-controller': '0.0.0.0:9090', 'secret': 'panel-secret'},
+                'policy': {'roles': {'internal-egress': 'DIRECT',
+                                     'ai-egress': 'DIRECT',
+                                     'general-egress': 'DIRECT'}},
+            }
+            deploy.write_vpn_secrets(project, {'vpn_password': 'secret-password'})
+            deploy.write_private(project / 'config/gateway.yaml', yaml.safe_dump(runtime_cfg).encode())
+            deploy.write_private(project / 'data/mihomo/generated.yaml', b'mode: rule\n')
+
+            # Candidate changes policy rules without changing code, VPN, or network
+            new_policy_dir = base / 'new-policy'
+            (new_policy_dir / 'rules').mkdir(parents=True)
+            (new_policy_dir / 'rules/ai.list').write_text('DOMAIN-SUFFIX,turns.goog\n')
+            (new_policy_dir / 'policy.yaml').write_text(yaml.safe_dump({
+                'rule-providers': {'ai': {'type': 'file', 'behavior': 'classical',
+                                          'format': 'text', 'path': './rules/ai.list'}},
+                'rules': ['RULE-SET,ai,ai-egress', 'MATCH,general-egress'],
+            }))
+            bundle = {
+                'version': '1.0.0',
+                'vpn_password': 'secret-password',
+                'policy_dir': deploy.policy_archive(str(new_policy_dir)),
+                'runtime': runtime_cfg,
+            }
+            api_calls = []
+
+            def fake_api(_cfg, path, method='GET', payload=None):
+                api_calls.append((method, path, payload))
+                if path == '/configs' and method == 'GET':
+                    return {'mode': 'rule'}
+                if path == '/proxies':
+                    return {'proxies': {}}
+                return None
+
+            def fake_subproc(cmd, **kwargs):
+                if cmd[:3] == ['systemctl', 'is-active', '--quiet']:
+                    return type('R', (), {'returncode': 0, 'stdout': b'', 'stderr': b''})()
+                raise AssertionError(f'unexpected subprocess call during hot-reload: {cmd}')
+
+            with patch.object(deploy, '_run_checked', return_value=b''), \
+                 patch.object(deploy, 'install_ui'), \
+                 patch.object(deploy._sub, 'api', side_effect=fake_api), \
+                 patch.object(deploy.subprocess, 'run', side_effect=fake_subproc), \
+                 patch('sys.stdout', io.StringIO()):
+                receipt = deploy.root_apply(fake_repo, bundle, project=project)
+            self.assertEqual(receipt['mode'], 'hot-reload')
+            self.assertTrue(any(m == 'PUT' and p == '/configs?force=true' for m, p, _ in api_calls))
+            self.assertIn('turns.goog', (project / 'config/policy/rules/ai.list').read_text())
 
 
 if __name__ == '__main__':

@@ -375,6 +375,55 @@ def stage_from_repo(repo, stage):
     return versions, dashboard_src
 
 
+def _same_tree_files(left, right):
+    left, right = pathlib.Path(left), pathlib.Path(right)
+    if left.exists() != right.exists():
+        return False
+    if not left.exists():
+        return True
+    if left.is_file() or right.is_file():
+        return left.is_file() and right.is_file() and left.read_bytes() == right.read_bytes()
+    left_files = {p.relative_to(left).as_posix(): p.read_bytes()
+                  for p in left.rglob('*') if p.is_file()}
+    right_files = {p.relative_to(right).as_posix(): p.read_bytes()
+                   for p in right.rglob('*') if p.is_file()}
+    return left_files == right_files
+
+
+def _can_hot_reload(project, stage, config, bundle):
+    if bundle.get('restore') or not (project / 'config/gateway.yaml').is_file():
+        return False
+    if not (project / 'data/mihomo/generated.yaml').is_file():
+        return False
+    if not config.get('clash', {}).get('enabled', True):
+        return False
+    for name in ('gatewayctl', 'versions.json'):
+        if not _same_tree_files(stage / name, project / name):
+            return False
+    for directory in ('gateway', 'bin', 'licenses', 'config/secrets'):
+        if not _same_tree_files(stage / directory, project / directory):
+            return False
+    try:
+        current = yaml.safe_load((project / 'config/gateway.yaml').read_text())
+        if not isinstance(current, dict):
+            return False
+        for key in ('network', 'vpn', 'clash', 'usage'):
+            if current.get(key) != config.get(key):
+                return False
+        if (_config.controller_listener(current) != _config.controller_listener(config)
+                or current.get('mihomo', {}).get('secret') != config.get('mihomo', {}).get('secret')):
+            return False
+        if (current.get('subscription', {}).get('enabled', False)
+                != config.get('subscription', {}).get('enabled', False)
+                or current.get('subscription', {}).get('interval_seconds', 86400)
+                != config.get('subscription', {}).get('interval_seconds', 86400)):
+            return False
+    except Exception:
+        return False
+    return subprocess.run(['systemctl', 'is-active', '--quiet', 'home-gateway'],
+                          capture_output=True, timeout=10).returncode == 0
+
+
 def seed_geodata(repo, mihomo_data_dir):
     repo = pathlib.Path(repo)
     mihomo_data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -527,46 +576,86 @@ def root_apply(repo, bundle, validate_only=False, project=None):
                 shutil.copy2(data / rel, target)
 
         PHASE = 'apply'
-        subprocess.run(['systemctl', 'stop', 'home-gateway'], capture_output=True, timeout=45)
+        reloaded_in_place = False
+        if _can_hot_reload(project, stage, config, bundle):
+            try:
+                previous_choices = _sub.selections(config)
+                current_mode = _sub.api(config, '/configs').get('mode', config['mihomo'].get('mode', 'rule'))
+                policy_target = project / 'config/policy'
+                if policy_target.exists():
+                    shutil.rmtree(policy_target)
+                shutil.copytree(stage / 'config/policy', policy_target)
+                write_private(project / 'config/gateway.yaml',
+                              (stage / 'config/gateway.yaml').read_bytes())
+                private_tree(project / 'config')
+                for rel in restored:
+                    write_private(data / rel, (candidate_data / rel).read_bytes())
+                live_policy = _config.validate_policy(
+                    yaml.safe_load((policy_target / 'policy.yaml').read_text()),
+                    config['policy']['roles'], policy_target,
+                )
+                live_generated = _config.render_mihomo(config, subscription_data, policy=live_policy)
+                live_generated['mode'] = current_mode
+                runtime_yaml = data / 'mihomo/generated.yaml'
+                write_private(runtime_yaml,
+                              yaml.safe_dump(live_generated, allow_unicode=True, sort_keys=False).encode())
+                _sub.api(config, '/configs?force=true', 'PUT', {'path': str(runtime_yaml)})
+                _sub.restore_selections(config, previous_choices)
+                reloaded_in_place = True
+            except Exception:
+                # Restore backed-up config/runtime files and fall through to clean full restart
+                if (backup / 'config').exists():
+                    if (project / 'config').exists():
+                        shutil.rmtree(project / 'config')
+                    shutil.copytree(backup / 'config', project / 'config')
+                for rel in restored:
+                    saved = backup / 'runtime-data' / rel
+                    if saved.exists():
+                        write_private(data / rel, saved.read_bytes())
+                reloaded_in_place = False
+
+        if not reloaded_in_place:
+            subprocess.run(['systemctl', 'stop', 'home-gateway'], capture_output=True, timeout=45)
         try:
-            for filename in managed_files:
-                shutil.copy2(stage / filename, project / filename)
-            for directory in managed_dirs:
-                target = project / directory
-                if target.exists():
-                    shutil.rmtree(target)
-                if (stage / directory).exists():
-                    shutil.copytree(stage / directory, target)
-            if ui.exists():
-                shutil.rmtree(ui)
-            ui.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            shutil.copytree(stage / 'ui', ui)
-            for rel in restored:
-                write_private(data / rel, (candidate_data / rel).read_bytes())
+            if not reloaded_in_place:
+                for filename in managed_files:
+                    shutil.copy2(stage / filename, project / filename)
+                for directory in managed_dirs:
+                    target = project / directory
+                    if target.exists():
+                        shutil.rmtree(target)
+                    if (stage / directory).exists():
+                        shutil.copytree(stage / directory, target)
+                if ui.exists():
+                    shutil.rmtree(ui)
+                ui.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                shutil.copytree(stage / 'ui', ui)
+                for rel in restored:
+                    write_private(data / rel, (candidate_data / rel).read_bytes())
 
-            install_systemd_units(project, config)
-            subprocess.run(['systemctl', 'reset-failed', 'home-gateway-base', 'home-gateway'],
-                           capture_output=True, timeout=20)
-            _run_checked(['systemctl', 'restart', 'home-gateway-base'], project)
-            _run_checked(['systemctl', 'start', 'home-gateway'], project)
+                install_systemd_units(project, config)
+                subprocess.run(['systemctl', 'reset-failed', 'home-gateway-base', 'home-gateway'],
+                               capture_output=True, timeout=20)
+                _run_checked(['systemctl', 'restart', 'home-gateway-base'], project)
+                _run_checked(['systemctl', 'start', 'home-gateway'], project)
 
-            status_file = _config.RUN / 'status.json'
-            deadline = time.monotonic() + 45
-            while time.monotonic() < deadline:
-                if status_file.exists() and time.time() - status_file.stat().st_mtime < 3:
-                    live = _config.read_json(status_file) or {}
-                    proxy_ready = not config.get('clash', {}).get('enabled', True) or live.get('transparent_proxy')
-                    vpn_ready = not config.get('vpn', {}).get('enabled', True) or live.get('vpn_connected')
-                    if proxy_ready and vpn_ready:
-                        break
-                time.sleep(1)
-            else:
-                raise RuntimeError('Gateway did not become healthy after deployment')
+                status_file = _config.RUN / 'status.json'
+                deadline = time.monotonic() + 45
+                while time.monotonic() < deadline:
+                    if status_file.exists() and time.time() - status_file.stat().st_mtime < 3:
+                        live = _config.read_json(status_file) or {}
+                        proxy_ready = not config.get('clash', {}).get('enabled', True) or live.get('transparent_proxy')
+                        vpn_ready = not config.get('vpn', {}).get('enabled', True) or live.get('vpn_connected')
+                        if proxy_ready and vpn_ready:
+                            break
+                    time.sleep(1)
+                else:
+                    raise RuntimeError('Gateway did not become healthy after deployment')
 
-            if selected is not None:
-                _sub.restore_selections(config, selected)
-            if config.get('subscription', {}).get('enabled', False):
-                _run_checked(['systemctl', 'start', 'home-gateway-subscription.timer'], project)
+                if selected is not None:
+                    _sub.restore_selections(config, selected)
+                if config.get('subscription', {}).get('enabled', False):
+                    _run_checked(['systemctl', 'start', 'home-gateway-subscription.timer'], project)
         except Exception:
             PHASE = 'rollback'
             subprocess.run(['systemctl', 'stop', 'home-gateway'], capture_output=True, timeout=45)
@@ -598,7 +687,9 @@ def root_apply(repo, bundle, validate_only=False, project=None):
             _run_checked(['systemctl', 'restart', 'home-gateway-base', 'home-gateway'], project)
             raise RuntimeError('Deployment failed; the previous release was restored') from None
 
-        receipt = {'state': 'success', 'version': versions['version'], 'backup': str(backup),
+        receipt = {'state': 'success', 'version': versions['version'],
+                   'mode': 'hot-reload' if reloaded_in_place else 'restart',
+                   'backup': str(backup),
                    'updated_at': datetime.datetime.now().astimezone().isoformat()}
         write_private(data / 'deployment.json', (json.dumps(receipt, indent=2) + '\n').encode())
         (data / 'deployment-error.log').unlink(missing_ok=True)
