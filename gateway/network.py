@@ -58,8 +58,29 @@ def interface_name(value):
     return value
 
 
+def corporate_dns(prefixes, dns):
+    """Keep only corporate VPN DNS servers (covered by split routes or non-global IPv4)."""
+    networks = []
+    for value in prefixes:
+        network = ipaddress.IPv4Network(value, strict=False)
+        if network.prefixlen != 0:
+            networks.append(network)
+    kept = []
+    for raw in dns:
+        address = ipaddress.IPv4Address(raw)
+        if address.is_loopback or address.is_multicast or address.is_unspecified:
+            continue
+        if not address.is_global or any(address in network for network in networks):
+            text = str(address)
+            if text not in kept:
+                kept.append(text)
+    return kept
+
+
 def advertised_prefixes(policy):
-    values = list(policy.get('prefixes', [])) + [value + '/32' for value in policy.get('dns', [])]
+    prefixes = list(policy.get('prefixes', []))
+    dns = corporate_dns(prefixes, policy.get('dns', []))
+    values = prefixes + [value + '/32' for value in dns]
     networks = [ipaddress.IPv4Network(value, strict=False) for value in values]
     reserved = ipaddress.IPv4Network(TAILSCALE_CLIENTS)
     if any(network.prefixlen == 0 or network.overlaps(reserved) for network in networks):
@@ -85,8 +106,9 @@ def apply_base(config, policy):
     lan = interface_name(config['network']['interface'])
     vpn = interface_name(config['vpn']['interface'])
     clients = ', '.join(validated_networks(config['network']['clients']))
-    corporate = ', '.join(validated_networks(policy.get('prefixes', []) +
-                                             [x + '/32' for x in policy.get('dns', [])]))
+    prefixes = list(policy.get('prefixes', []))
+    dns = corporate_dns(prefixes, policy.get('dns', []))
+    corporate = ', '.join(validated_networks(prefixes + [x + '/32' for x in dns]))
     corporate_elements = f'elements = {{ {corporate} }};' if corporate else ''
     controller_address, controller_port = controller_listener(config)
     guarded_ports = sorted(set(lan_service_ports(config)) | (
@@ -217,8 +239,9 @@ def ensure_proxy_routing():
 def proxy_on(config, policy):
     lan = interface_name(config['network']['interface'])
     clients = ', '.join(validated_networks(config['network']['clients']))
-    corporate = ', '.join(validated_networks(policy.get('prefixes', []) +
-                                             [x + '/32' for x in policy.get('dns', [])]))
+    prefixes = list(policy.get('prefixes', []))
+    dns = corporate_dns(prefixes, policy.get('dns', []))
+    corporate = ', '.join(validated_networks(prefixes + [x + '/32' for x in dns]))
     corporate_elements = f'elements = {{ {corporate} }};' if corporate else ''
     remote_divert = (f'    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} counter jump proxy\n'
                      if tailscale_exit_enabled(config) else '')

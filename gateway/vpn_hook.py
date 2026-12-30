@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import config as _config
-from network import advertised_prefixes, read_policy, run, save_json
+from network import advertised_prefixes, corporate_dns, read_policy, run, save_json
 
 
 def main():
@@ -30,6 +30,7 @@ def main():
             prefixes.append(str(network))
         if not prefixes:
             raise RuntimeError('VPN supplied no IPv4 split routes; refusing an unexpected full tunnel')
+        dns = corporate_dns(prefixes, dns)
         if _config.load_config()['network'].get('tailscale_exit', False):
             advertised_prefixes({'prefixes': prefixes, 'dns': dns})
     for key in ('INTERNAL_IP4_DNS', 'INTERNAL_IP6_DNS', 'CISCO_DEF_DOMAIN', 'CISCO_SPLIT_DNS'):
@@ -41,6 +42,8 @@ def main():
     if reason in ('connect', 'reconnect'):
         domains = [d.strip().lstrip('~') for d in re.split(r'[,;\s]+', os.environ.get('CISCO_SPLIT_DNS', ''))
                    if d.strip()]
+        for stale in set(policy.get('dns', [])) - set(dns):
+            run(['ip', '-4', 'route', 'del', stale + '/32', 'dev', interface], check=False)
         for address in dns:
             run(['ip', '-4', 'route', 'replace', address + '/32', 'dev', interface])
         policy = {'up': True, 'prefixes': prefixes, 'dns': dns, 'domains': domains}

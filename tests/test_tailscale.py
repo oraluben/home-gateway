@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT))
 from gateway import config as _config
 from gateway import daemon
 from gateway import prepare as host
-from gateway.network import advertised_prefixes, desired_routes
+from gateway.network import advertised_prefixes, corporate_dns, desired_routes
 
 
 class PushedRouteTests(unittest.TestCase):
@@ -32,9 +32,13 @@ class PushedRouteTests(unittest.TestCase):
             self.assertEqual(run.call_count, 4)
             self.assertEqual(saved[-1]['state'], 'exhausted')
 
-    def test_corporate_destinations_are_retained_while_vpn_is_down(self):
-        policy = {'up': False, 'prefixes': ['10.2.0.0/16', '10.2.1.1/32'], 'dns': ['10.2.1.2', '223.5.5.5']}
-        self.assertEqual(advertised_prefixes(policy), ['10.2.0.0/16', '223.5.5.5/32'])
+    def test_corporate_destinations_are_retained_while_public_fallback_dns_is_excluded(self):
+        policy = {'up': False, 'prefixes': ['10.2.0.0/16', '10.2.1.1/32', '203.0.113.0/24'],
+                  'dns': ['10.2.1.2', '10.3.1.2', '203.0.113.53', '223.5.5.5', '8.8.8.8']}
+        self.assertEqual(corporate_dns(policy['prefixes'], policy['dns']),
+                         ['10.2.1.2', '10.3.1.2', '203.0.113.53'])
+        self.assertEqual(advertised_prefixes(policy),
+                         ['10.2.0.0/16', '10.3.1.2/32', '203.0.113.0/24'])
 
     def test_exit_withdrawal_also_withdraws_pushed_routes(self):
         policy = {'prefixes': ['10.2.0.0/16']}

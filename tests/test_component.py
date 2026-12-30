@@ -169,6 +169,7 @@ class DnsSelfHealingTests(unittest.TestCase):
             with patch.object(_config, 'RUN', root), \
                  patch.object(daemon.time, 'monotonic', side_effect=lambda: now['t']), \
                  patch.object(daemon.pathlib.Path, 'exists', return_value=True), \
+                 patch.object(sync, '_resolved_stub_wedged', return_value=False), \
                  patch.object(sync, '_current_resolved_pid', side_effect=lambda: next(pids)), \
                  patch.object(daemon, 'run', side_effect=lambda args, **_: calls.append(args) or types.SimpleNamespace(returncode=0)):
                 sync.poll(policy)
@@ -181,6 +182,31 @@ class DnsSelfHealingTests(unittest.TestCase):
                 sync.poll(policy)
                 self.assertIn(['resolvectl', 'dns', 'vpn0', '10.2.1.1'], calls)
                 self.assertIn(['resolvectl', 'domain', 'vpn0', '~corp.internal'], calls)
+
+    def test_wedged_resolved_tcp_stub_restarts_resolved_and_filters_public_vpn_dns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            tcp_proc = root / 'proc_net_tcp'
+            tcp_proc.write_text(
+                '  sl  local_address rem_address   st tx_queue rx_queue\n'
+                '   1: 3500007F:0035 00000000:0000 0A 00000000:00001001 00:00000000\n'
+            )
+            self.assertTrue(daemon.DnsSynchronizer._resolved_stub_wedged(tcp_proc))
+            calls = []
+            policy = {'up': True, 'prefixes': ['10.2.8.230/31'],
+                      'dns': ['10.2.8.230', '223.5.5.5'], 'domains': ['corp.internal']}
+            sync = daemon.DnsSynchronizer('vpn0')
+            with patch.object(_config, 'RUN', root), \
+                 patch.object(daemon.time, 'monotonic', return_value=100.0), \
+                 patch.object(daemon.pathlib.Path, 'exists', return_value=True), \
+                 patch.object(sync, '_resolved_stub_wedged', return_value=True), \
+                 patch.object(sync, '_current_resolved_pid', return_value='3003'), \
+                 patch.object(daemon, 'run', side_effect=lambda args, **_: calls.append(args) or types.SimpleNamespace(returncode=0)), \
+                 patch('builtins.print'):
+                sync.poll(policy)
+                self.assertIn(['systemctl', 'restart', 'systemd-resolved'], calls)
+                self.assertIn(['resolvectl', 'dns', 'vpn0', '10.2.8.230'], calls)
+                self.assertNotIn(['resolvectl', 'dns', 'vpn0', '10.2.8.230', '223.5.5.5'], calls)
 
 
 if __name__ == '__main__':

@@ -14,11 +14,11 @@ import yaml
 
 try:
     from . import config as _config
-    from .network import (apply_base, configure_resolved, desired_routes,
+    from .network import (apply_base, configure_resolved, corporate_dns, desired_routes,
                           ensure_proxy_routing, proxy_off, proxy_on, read_policy, run, save_json)
 except ImportError:
     import config as _config
-    from network import (apply_base, configure_resolved, desired_routes,
+    from network import (apply_base, configure_resolved, corporate_dns, desired_routes,
                          ensure_proxy_routing, proxy_off, proxy_on, read_policy, run, save_json)
 
 
@@ -158,6 +158,8 @@ class DnsSynchronizer:
         self.previous_key = None
         self.resolved_pid = None
         self.last_pid_check = 0
+        self.last_health_check = None
+        self.last_restart = None
 
     @staticmethod
     def _current_resolved_pid():
@@ -165,22 +167,46 @@ class DnsSynchronizer:
                                 capture_output=True, text=True, timeout=5)
         return result.stdout.strip() if result.returncode == 0 else None
 
+    @staticmethod
+    def _resolved_stub_wedged(tcp_path='/proc/net/tcp', threshold=1024):
+        try:
+            for line in pathlib.Path(tcp_path).read_text().splitlines():
+                parts = line.split()
+                if len(parts) > 4 and parts[1] == '3500007F:0035' and parts[3] == '0A':
+                    _, rx_q = (int(x, 16) for x in parts[4].split(':'))
+                    if rx_q >= threshold:
+                        return True
+        except (OSError, ValueError):
+            pass
+        return False
+
     def poll(self, policy):
         now = time.monotonic()
         exists = pathlib.Path('/sys/class/net', self.interface).exists()
-        active = bool(policy.get('up') and exists and policy.get('dns'))
-        key = json.dumps([active, policy.get('dns'), policy.get('domains')], sort_keys=True)
+        dns = corporate_dns(policy.get('prefixes', []), policy.get('dns', []))
+        active = bool(policy.get('up') and exists and dns)
+        key = json.dumps([active, dns, policy.get('domains')], sort_keys=True)
         pid_changed = False
+        restarted = False
+        if self.last_health_check is None or now - self.last_health_check >= 15:
+            self.last_health_check = now
+            if ((self.last_restart is None or now - self.last_restart >= 60)
+                    and self._resolved_stub_wedged()):
+                print('systemd-resolved TCP stub backlog saturated; restarting systemd-resolved', flush=True)
+                run(['systemctl', 'restart', 'systemd-resolved'], check=False)
+                self.last_restart = now
+                self.resolved_pid = None
+                restarted = True
         if active and now - self.last_pid_check >= 15:
             self.last_pid_check = now
             current_pid = self._current_resolved_pid()
             if current_pid and current_pid != '0' and current_pid != self.resolved_pid:
                 pid_changed = self.resolved_pid is not None
                 self.resolved_pid = current_pid
-        if key != self.previous_key or pid_changed:
+        if key != self.previous_key or pid_changed or restarted:
             try:
                 if active:
-                    run(['resolvectl', 'dns', self.interface] + policy['dns'])
+                    run(['resolvectl', 'dns', self.interface] + dns)
                     domains = ['~' + d.lstrip('*.') for d in policy.get('domains', [])] or ['~.']
                     run(['resolvectl', 'domain', self.interface] + domains)
                     run(['resolvectl', 'default-route', self.interface, 'no'])
