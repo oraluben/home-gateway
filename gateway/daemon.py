@@ -1,5 +1,6 @@
 """Unified native gateway supervisor: Mihomo, OpenConnect, Usage, DNS, and Tailscale routes."""
 import argparse
+import concurrent.futures
 import json
 import os
 import pathlib
@@ -14,12 +15,16 @@ import yaml
 
 try:
     from . import config as _config
-    from .network import (apply_base, configure_resolved, corporate_dns, desired_routes,
-                          ensure_proxy_routing, proxy_off, proxy_on, read_policy, run, save_json)
+    from .network import (DNS_BYPASS_MARK, DNS_FILTER_PORT, apply_base, configure_resolved,
+                          corporate_dns, desired_routes, ensure_proxy_routing, proxy_off, proxy_on,
+                          read_policy, resolve_lan_address, run, save_json,
+                          synthesize_ipv4_only_nodata)
 except ImportError:
     import config as _config
-    from network import (apply_base, configure_resolved, corporate_dns, desired_routes,
-                         ensure_proxy_routing, proxy_off, proxy_on, read_policy, run, save_json)
+    from network import (DNS_BYPASS_MARK, DNS_FILTER_PORT, apply_base, configure_resolved,
+                         corporate_dns, desired_routes, ensure_proxy_routing, proxy_off, proxy_on,
+                         read_policy, resolve_lan_address, run, save_json,
+                         synthesize_ipv4_only_nodata)
 
 
 def tcp_reachable(server, default_port=443, timeout=3.0):
@@ -148,6 +153,177 @@ class Component:
     def retry(self):
         self.stop()
         self.attempts, self.next_attempt, self.last_exit = 0, 0, None
+
+
+class Ipv4DnsFilter:
+    """Synthesize RFC 4074 NODATA for AAAA/HTTPS queries and relay other DNS to systemd-resolved."""
+
+    SO_MARK = getattr(socket, 'SO_MARK', 36)
+    IP_FREEBIND = getattr(socket, 'IP_FREEBIND', 15)
+
+    def __init__(self, addresses, port=DNS_FILTER_PORT, upstream=('127.0.0.53', 53),
+                 mark=DNS_BYPASS_MARK):
+        self.addresses = tuple(dict.fromkeys(addresses))
+        self.port = port
+        self.upstream = upstream
+        self.mark = mark
+        self.sockets = []
+        self.pool = None
+        self.running = False
+
+    def _mark_socket(self, sock):
+        if self.mark is not None:
+            sock.setsockopt(socket.SOL_SOCKET, self.SO_MARK, self.mark)
+
+    @staticmethod
+    def _recv_exact(sock, length):
+        chunks = bytearray()
+        while len(chunks) < length:
+            part = sock.recv(length - len(chunks))
+            if not part:
+                return None
+            chunks.extend(part)
+        return bytes(chunks)
+
+    def _forward_udp(self, listener, payload, client):
+        up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._mark_socket(up)
+            up.settimeout(4.0)
+            up.sendto(payload, self.upstream)
+            reply, _ = up.recvfrom(65535)
+            listener.sendto(reply, client)
+        except OSError:
+            pass
+        finally:
+            up.close()
+
+    def _udp_loop(self, listener):
+        while self.running:
+            try:
+                payload, client = listener.recvfrom(65535)
+            except TimeoutError:
+                continue
+            except OSError:
+                if not self.running:
+                    break
+                continue
+            nodata = synthesize_ipv4_only_nodata(payload)
+            if nodata is not None:
+                try:
+                    listener.sendto(nodata, client)
+                except OSError:
+                    pass
+                continue
+            try:
+                self.pool.submit(self._forward_udp, listener, payload, client)
+            except RuntimeError:
+                break
+
+    def _handle_tcp(self, conn):
+        up = None
+        try:
+            conn.settimeout(4.0)
+            while self.running:
+                header = self._recv_exact(conn, 2)
+                if not header:
+                    break
+                size = int.from_bytes(header, 'big')
+                if size == 0:
+                    break
+                payload = self._recv_exact(conn, size)
+                if payload is None:
+                    break
+                nodata = synthesize_ipv4_only_nodata(payload)
+                if nodata is not None:
+                    conn.sendall(len(nodata).to_bytes(2, 'big') + nodata)
+                    continue
+                if up is None:
+                    up = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    self._mark_socket(up)
+                    up.settimeout(4.0)
+                    up.connect(self.upstream)
+                up.sendall(header + payload)
+                rheader = self._recv_exact(up, 2)
+                if not rheader:
+                    break
+                rbody = self._recv_exact(up, int.from_bytes(rheader, 'big'))
+                if rbody is None:
+                    break
+                conn.sendall(rheader + rbody)
+        except OSError:
+            pass
+        finally:
+            if up is not None:
+                try:
+                    up.close()
+                except OSError:
+                    pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _tcp_loop(self, listener):
+        while self.running:
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                if not self.running:
+                    break
+                continue
+            try:
+                self.pool.submit(self._handle_tcp, conn)
+            except RuntimeError:
+                conn.close()
+                break
+
+    def start(self):
+        if self.running:
+            return
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=64, thread_name_prefix='dns-v4')
+        self.running = True
+        try:
+            for address in self.addresses:
+                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if not address.startswith('127.'):
+                    udp.setsockopt(socket.IPPROTO_IP, self.IP_FREEBIND, 1)
+                udp.bind((address, self.port))
+                udp.settimeout(0.5)
+                self.sockets.append(udp)
+
+                tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if not address.startswith('127.'):
+                    tcp.setsockopt(socket.IPPROTO_IP, self.IP_FREEBIND, 1)
+                tcp.bind((address, self.port))
+                tcp.listen(256)
+                tcp.settimeout(0.5)
+                self.sockets.append(tcp)
+
+                threading.Thread(target=self._udp_loop, args=(udp,), daemon=True).start()
+                threading.Thread(target=self._tcp_loop, args=(tcp,), daemon=True).start()
+        except Exception:
+            self.stop()
+            raise
+
+    def healthy(self):
+        return bool(self.running and self.sockets)
+
+    def stop(self):
+        self.running = False
+        for sock in self.sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self.sockets.clear()
+        if self.pool is not None:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+            self.pool = None
 
 
 class DnsSynchronizer:
@@ -359,8 +535,11 @@ def run_daemon():
     apply_base(config, policy)
 
     dns_sync = DnsSynchronizer(config['vpn']['interface'])
+    dns_filter = None
     components = []
     if config['clash'].get('enabled', True):
+        dns_filter = Ipv4DnsFilter(('127.0.0.1', resolve_lan_address(config)))
+        dns_filter.start()
         mihomo = _config.render_mihomo(config)
         runtime = _config.DATA / 'mihomo'
         runtime.mkdir(exist_ok=True, mode=0o700)
@@ -414,7 +593,8 @@ def run_daemon():
             policy = read_policy()
             dns_sync.poll(policy)
             clash = next((c for c in components if c.name == 'clash'), None)
-            capture = bool(clash and clash.process and port_listening(7893))
+            capture = bool(clash and clash.process and port_listening(7893)
+                           and (dns_filter is None or dns_filter.healthy()))
             network_state = json.dumps([capture, policy], sort_keys=True)
             if network_state != last_network_state:
                 apply_base(config, policy)
@@ -447,6 +627,8 @@ def run_daemon():
             if comp.name == 'usage':
                 comp.stop()
         proxy_off()
+        if dns_filter is not None:
+            dns_filter.stop()
         for comp in components:
             if comp.name != 'usage':
                 comp.stop()

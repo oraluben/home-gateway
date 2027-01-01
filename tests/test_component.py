@@ -208,6 +208,98 @@ class DnsSelfHealingTests(unittest.TestCase):
                 self.assertIn(['resolvectl', 'dns', 'vpn0', '10.2.8.230'], calls)
                 self.assertNotIn(['resolvectl', 'dns', 'vpn0', '10.2.8.230', '223.5.5.5'], calls)
 
+    def test_ipv4_dns_filter_synthesizes_nodata_and_relays_ipv4_over_udp_and_tcp(self):
+        import socket
+        import threading
+
+        def make_query(txid, qname, qtype):
+            labels = b''.join(bytes([len(p)]) + p.encode() for p in qname.split('.')) + b'\x00'
+            return txid + b'\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' + labels + qtype.to_bytes(2, 'big') + b'\x00\x01'
+
+        up_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        up_udp.bind(('127.0.0.1', 0))
+        up_port = up_udp.getsockname()[1]
+        up_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        up_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        up_tcp.bind(('127.0.0.1', up_port))
+        up_tcp.listen(8)
+        running = {'on': True}
+        upstream_hits = []
+
+        def fake_reply(pkt):
+            upstream_hits.append(int.from_bytes(pkt[-4:-2], 'big'))
+            return (pkt[:2] + b'\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00' + pkt[12:]
+                    + b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7b\xcf\xd1\x85')
+
+        def serve_udp():
+            up_udp.settimeout(0.2)
+            while running['on']:
+                try:
+                    data, cli = up_udp.recvfrom(4096)
+                    up_udp.sendto(fake_reply(data), cli)
+                except OSError:
+                    pass
+
+        def serve_tcp():
+            up_tcp.settimeout(0.2)
+            while running['on']:
+                try:
+                    c, _ = up_tcp.accept()
+                    c.settimeout(1.0)
+                    while True:
+                        h = c.recv(2)
+                        if not h:
+                            break
+                        body = c.recv(int.from_bytes(h, 'big'))
+                        rep = fake_reply(body)
+                        c.sendall(len(rep).to_bytes(2, 'big') + rep)
+                    c.close()
+                except OSError:
+                    pass
+
+        threading.Thread(target=serve_udp, daemon=True).start()
+        threading.Thread(target=serve_tcp, daemon=True).start()
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(('127.0.0.1', 0))
+        filter_port = probe.getsockname()[1]
+        probe.close()
+
+        dns_filter = daemon.Ipv4DnsFilter(('127.0.0.1',), port=filter_port,
+                                          upstream=('127.0.0.1', up_port), mark=None)
+        dns_filter.start()
+        try:
+            # UDP AAAA -> synthesized NODATA without hitting upstream
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(2.0)
+            s.sendto(make_query(b'\x11\x11', 'pay.xiaojukeji.com', 28), ('127.0.0.1', filter_port))
+            r_aaaa, _ = s.recvfrom(4096)
+            self.assertEqual(int.from_bytes(r_aaaa[6:8], 'big'), 0)
+            # UDP A -> relayed to upstream
+            s.sendto(make_query(b'\x22\x22', 'pay.xiaojukeji.com', 1), ('127.0.0.1', filter_port))
+            r_a, _ = s.recvfrom(4096)
+            self.assertEqual(int.from_bytes(r_a[6:8], 'big'), 1)
+            s.close()
+
+            # TCP pipelined: HTTPS(65) NODATA + A(1) upstream relay on one TCP stream
+            ts = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            ts.settimeout(2.0)
+            ts.connect(('127.0.0.1', filter_port))
+            for tx, qt, expected_an in ((b'\x33\x33', 65, 0), (b'\x44\x44', 1, 1)):
+                q = make_query(tx, 'pay.xiaojukeji.com', qt)
+                ts.sendall(len(q).to_bytes(2, 'big') + q)
+                rlen = int.from_bytes(daemon.Ipv4DnsFilter._recv_exact(ts, 2), 'big')
+                resp = daemon.Ipv4DnsFilter._recv_exact(ts, rlen)
+                self.assertEqual(resp[:2], tx)
+                self.assertEqual(int.from_bytes(resp[6:8], 'big'), expected_an)
+            ts.close()
+            self.assertEqual(upstream_hits, [1, 1])
+        finally:
+            dns_filter.stop()
+            running['on'] = False
+            up_udp.close()
+            up_tcp.close()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -136,14 +136,36 @@ class FirewallAndResolvedTests(unittest.TestCase):
         body = self.rules(network.apply_base, True)
         self.assertIn('iifname "tailscale0" ip saddr 100.64.0.0/10 ip daddr @corporate oifname != "vpn0" counter reject', body)
         self.assertIn('iifname "tailscale0" ip saddr 100.64.0.0/10 oifname { "lan0", "vpn0" } counter masquerade', body)
-        self.assertIn('iifname "tailscale0" meta nfproto ipv6 counter reject with icmpv6 type no-route', body)
+        self.assertIn('iifname "tailscale0" meta nfproto ipv6 meta l4proto tcp counter reject with tcp reset', body)
+        self.assertIn('iifname "tailscale0" meta nfproto ipv6 counter reject with icmpv6 type admin-prohibited', body)
+        self.assertIn('meta l4proto { tcp, udp } th dport 1053 counter reject', body)
 
     def test_remote_proxy_capture_excludes_local_and_corporate_destinations_before_tproxy(self):
         body = self.rules(network.proxy_on, True)
         self.assertIn('iifname "tailscale0" ip saddr 100.64.0.0/10 counter jump proxy', body)
-        for exception in ('fib daddr type local return', 'ip daddr @corporate return', '100.64.0.0/10', 'th dport 53 return'):
+        self.assertIn('ip daddr 192.168.1.201 udp dport 53 counter dnat ip to 192.168.1.201:1053', body)
+        self.assertIn('ip daddr 127.0.0.53 meta mark != 0x7053 udp dport 53 counter dnat ip to 127.0.0.1:1053', body)
+        for exception in ('fib daddr type local return', 'ip daddr @corporate return', '100.64.0.0/10', 'th dport { 53, 1053 } return'):
             self.assertLess(body.index(exception), body.index('tproxy ip'))
         self.assertIn('iifname "lan0" ip saddr @clients jump proxy', body)
+
+    def test_synthesize_ipv4_only_nodata_strips_aaaa_and_https_while_forwarding_a(self):
+        def query(qname, qtype, ar_opt=b''):
+            labels = b''.join(bytes([len(p)]) + p.encode() for p in qname.split('.')) + b'\x00'
+            arcount = 1 if ar_opt else 0
+            return (b'\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00'
+                    + arcount.to_bytes(2, 'big') + labels + qtype.to_bytes(2, 'big') + b'\x00\x01' + ar_opt)
+
+        self.assertIsNone(network.synthesize_ipv4_only_nodata(query('pay.xiaojukeji.com', 1)))
+        for qtype in (28, 65):
+            edns_opt = b'\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x00'
+            reply = network.synthesize_ipv4_only_nodata(query('pay.xiaojukeji.com', qtype, edns_opt))
+            self.assertIsNotNone(reply)
+            self.assertEqual(reply[:2], b'\xab\xcd')
+            self.assertEqual(reply[3] & 0x0f, 0)  # RCODE = NOERROR
+            self.assertEqual(int.from_bytes(reply[4:6], 'big'), 1)  # QDCOUNT = 1
+            self.assertEqual(int.from_bytes(reply[6:8], 'big'), 0)  # ANCOUNT = 0
+            self.assertEqual(int.from_bytes(reply[10:12], 'big'), 0)  # ARCOUNT = 0
 
     def test_remote_ingress_is_optional_and_rejects_string_boolean(self):
         self.assertNotIn('tailscale0', self.rules(network.proxy_on, False))

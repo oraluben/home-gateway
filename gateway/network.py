@@ -3,6 +3,7 @@ import ipaddress
 import json
 import pathlib
 import re
+import struct
 import subprocess
 
 try:
@@ -17,11 +18,45 @@ tailscale_exit_enabled = _config.tailscale_exit_enabled
 
 # Leave Tailscale's reserved bits 16:23 (0xff0000) clear, including its connmark rules.
 MARK = '0x7001'
+DNS_BYPASS_MARK = 0x7053
+DNS_BYPASS_MARK_HEX = '0x7053'
+DNS_FILTER_PORT = 1053
 TABLE = '17001'
 RULE_PRIORITY = '17001'
 TAILSCALE_INTERFACE = 'tailscale0'
 TAILSCALE_CLIENTS = '100.64.0.0/10'
 RESOLVED_DROPIN = pathlib.Path('/etc/systemd/resolved.conf.d/90-home-gateway.conf')
+
+
+def synthesize_ipv4_only_nodata(packet):
+    """Return an RFC 4074 NOERROR/NODATA reply for IN AAAA(28) and HTTPS(65) queries, else None."""
+    if not isinstance(packet, (bytes, bytearray)) or len(packet) < 17:
+        return None
+    txid, flags, qdcount, ancount, nscount, _ = struct.unpack('!6H', packet[:12])
+    if (flags & 0x8000) != 0 or (flags & 0x7800) != 0 or qdcount != 1 or ancount != 0 or nscount != 0:
+        return None
+    offset = 12
+    for _ in range(128):
+        if offset >= len(packet):
+            return None
+        length = packet[offset]
+        if length == 0:
+            offset += 1
+            break
+        if (length & 0xC0) != 0:
+            return None
+        offset += 1 + length
+        if offset > len(packet) or offset - 12 > 255:
+            return None
+    else:
+        return None
+    if offset + 4 > len(packet):
+        return None
+    qtype, qclass = struct.unpack('!2H', packet[offset:offset + 4])
+    if qclass != 1 or qtype not in (28, 65):
+        return None
+    resp_flags = 0x8080 | (flags & 0x0110)
+    return struct.pack('!6H', txid, resp_flags, 1, 0, 0, 0) + bytes(packet[12:offset + 4])
 
 
 def lan_service_ports(config):
@@ -122,6 +157,11 @@ def apply_base(config, policy):
     iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} tcp dport {{ {ports_expr} }} accept
     tcp dport {{ {ports_expr} }} counter reject with tcp reset
 '''
+    dns_guard = f'''    iifname "lo" meta l4proto {{ tcp, udp }} th dport {DNS_FILTER_PORT} accept
+    iifname != "{vpn}" ip saddr @clients meta l4proto {{ tcp, udp }} th dport {DNS_FILTER_PORT} accept
+    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} meta l4proto {{ tcp, udp }} th dport {DNS_FILTER_PORT} accept
+    meta l4proto {{ tcp, udp }} th dport {DNS_FILTER_PORT} counter reject
+'''
     remote_guard = remote_nat = ipv6_guard = ''
     if tailscale_exit_enabled(config):
         remote_guard = (f'    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} '
@@ -129,7 +169,9 @@ def apply_base(config, policy):
         remote_nat = (f'    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} '
                       f'oifname {{ "{lan}", "{vpn}" }} counter masquerade\n')
         ipv6_guard = (f'    iifname "{TAILSCALE_INTERFACE}" meta nfproto ipv6 '
-                      f'counter reject with icmpv6 type no-route\n')
+                      f'meta l4proto tcp counter reject with tcp reset\n'
+                      f'    iifname "{TAILSCALE_INTERFACE}" meta nfproto ipv6 '
+                      f'counter reject with icmpv6 type admin-prohibited\n')
     replace_table('home_gateway_base', f'''table inet home_gateway_base {{
   set clients {{ type ipv4_addr; flags interval; auto-merge; elements = {{ {clients} }}; }}
   set corporate {{ type ipv4_addr; flags interval; auto-merge; {corporate_elements} }}
@@ -138,7 +180,7 @@ def apply_base(config, policy):
     iifname "{vpn}" ct state {{ established, related }} accept
     iifname "{vpn}" ip protocol icmp icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} accept
     iifname "{vpn}" counter reject
-{port_rules}  }}
+{dns_guard}{port_rules}  }}
   chain forward_guard {{
     type filter hook forward priority -5; policy accept;
     oifname "{vpn}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
@@ -238,17 +280,37 @@ def ensure_proxy_routing():
 
 def proxy_on(config, policy):
     lan = interface_name(config['network']['interface'])
+    lan_address = resolve_lan_address(config)
     clients = ', '.join(validated_networks(config['network']['clients']))
     prefixes = list(policy.get('prefixes', []))
     dns = corporate_dns(prefixes, policy.get('dns', []))
     corporate = ', '.join(validated_networks(prefixes + [x + '/32' for x in dns]))
     corporate_elements = f'elements = {{ {corporate} }};' if corporate else ''
+    exit_enabled = tailscale_exit_enabled(config)
     remote_divert = (f'    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} counter jump proxy\n'
-                     if tailscale_exit_enabled(config) else '')
+                     if exit_enabled else '')
+    remote_dns = (
+        f'    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} fib daddr type local '
+        f'udp dport 53 counter dnat ip to {lan_address}:{DNS_FILTER_PORT}\n'
+        f'    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} fib daddr type local '
+        f'tcp dport 53 counter dnat ip to {lan_address}:{DNS_FILTER_PORT}\n'
+        if exit_enabled else ''
+    )
     ensure_proxy_routing()
     replace_table('home_gateway_proxy', f'''table inet home_gateway_proxy {{
   set clients {{ type ipv4_addr; flags interval; auto-merge; elements = {{ {clients} }}; }}
   set corporate {{ type ipv4_addr; flags interval; auto-merge; {corporate_elements} }}
+  chain dns_prerouting {{
+    type nat hook prerouting priority dstnat; policy accept;
+    iifname "{lan}" ip saddr @clients ip daddr {lan_address} udp dport 53 counter dnat ip to {lan_address}:{DNS_FILTER_PORT}
+    iifname "{lan}" ip saddr @clients ip daddr {lan_address} tcp dport 53 counter dnat ip to {lan_address}:{DNS_FILTER_PORT}
+{remote_dns}\
+  }}
+  chain dns_output {{
+    type nat hook output priority -100; policy accept;
+    ip daddr 127.0.0.53 meta mark != {DNS_BYPASS_MARK_HEX} udp dport 53 counter dnat ip to 127.0.0.1:{DNS_FILTER_PORT}
+    ip daddr 127.0.0.53 meta mark != {DNS_BYPASS_MARK_HEX} tcp dport 53 counter dnat ip to 127.0.0.1:{DNS_FILTER_PORT}
+  }}
   chain divert {{
     type filter hook prerouting priority -140; policy accept;
     iifname "{lan}" ip saddr @clients jump proxy
@@ -258,7 +320,7 @@ def proxy_on(config, policy):
     fib daddr type local return
     ip daddr @corporate return
     ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} return
-    meta l4proto {{ tcp, udp }} th dport 53 return
+    meta l4proto {{ tcp, udp }} th dport {{ 53, {DNS_FILTER_PORT} }} return
     meta l4proto {{ tcp, udp }} counter tproxy ip to 127.0.0.1:7893 meta mark set {MARK} accept
   }}
 }}\n''')
