@@ -1,6 +1,7 @@
 """Privilege-separated local deployment, staging validation, rollback, and GPG backups."""
 import argparse
 import base64
+import concurrent.futures
 import copy
 import datetime
 import hashlib
@@ -15,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 import yaml
 
 try:
@@ -123,19 +125,30 @@ def materialize(config):
     for key in ('password_file', 'token_mode', 'token_file'):
         runtime['vpn'].pop(key, None)
     bundle = {'runtime': runtime}
+    if not vpn.get('credential') and not vpn.get('token'):
+        raise ValueError('VPN profile requires a password or a TOTP token')
+    secret_keys = {
+        'subscription_url': config['secrets']['subscription_url'],
+        'controller': config['secrets']['controller'],
+    }
     if vpn.get('credential'):
-        runtime['vpn']['password_file'] = 'secrets/vpn-password'
-        bundle['vpn_password'] = secret(vpn['credential'])
+        secret_keys['vpn_password'] = vpn['credential']
     if vpn.get('token'):
         if vpn['token'].get('mode') != 'totp':
             raise ValueError('Only TOTP token profiles are supported')
+        secret_keys['vpn_token'] = vpn['token']['credential']
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(secret_keys)) as pool:
+        futures = {name: pool.submit(secret, entry) for name, entry in secret_keys.items()}
+        resolved = {name: future.result() for name, future in futures.items()}
+    if 'vpn_password' in resolved:
+        runtime['vpn']['password_file'] = 'secrets/vpn-password'
+        bundle['vpn_password'] = resolved['vpn_password']
+    if 'vpn_token' in resolved:
         runtime['vpn'].update(token_mode='totp', token_file='secrets/vpn-token')
-        bundle['vpn_token'] = _config.validate_totp(secret(vpn['token']['credential']),
+        bundle['vpn_token'] = _config.validate_totp(resolved['vpn_token'],
                                                     vpn['token'].get('encoding'))
-    if not vpn.get('credential') and not vpn.get('token'):
-        raise ValueError('VPN profile requires a password or a TOTP token')
-    runtime.setdefault('subscription', {})['url'] = secret(config['secrets']['subscription_url'])
-    runtime.setdefault('mihomo', {})['secret'] = secret(config['secrets']['controller'])
+    runtime.setdefault('subscription', {})['url'] = resolved['subscription_url']
+    runtime.setdefault('mihomo', {})['secret'] = resolved['controller']
     policy_dir = config.get('policy_dir')
     if not isinstance(policy_dir, str) or not policy_dir:
         raise ValueError('policy_dir is required for deployment')
@@ -174,12 +187,76 @@ def decrypt_snapshot(path):
     return result.stdout
 
 
+MAX_BACKUPS = 5
+
+
+def file_sha256(path):
+    with pathlib.Path(path).open('rb') as stream:
+        if hasattr(hashlib, 'file_digest'):
+            return hashlib.file_digest(stream, 'sha256').hexdigest()
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+
 def write_private(path, body, mode=0o600):
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.parent.chmod(0o700)
-    path.write_bytes(body)
-    path.chmod(mode)
+    temporary = path.with_name(f'.{path.name}.{uuid.uuid4().hex[:8]}.tmp')
+    try:
+        temporary.write_bytes(body)
+        temporary.chmod(mode)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def link_or_copy_file(source, destination, mode=None):
+    source, destination = pathlib.Path(source), pathlib.Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.unlink(missing_ok=True)
+    if not source.is_symlink():
+        st = source.stat()
+        if st.st_uid == os.geteuid() and (mode is None or (st.st_mode & 0o777) == mode):
+            try:
+                os.link(source, destination)
+                return
+            except OSError:
+                pass
+    shutil.copy2(source, destination)
+    if mode is not None:
+        destination.chmod(mode)
+
+
+def link_or_copy_tree(source, destination):
+    source, destination = pathlib.Path(source), pathlib.Path(destination)
+    src_mode = source.stat().st_mode & 0o777
+    destination.mkdir(parents=True, exist_ok=True, mode=src_mode)
+    destination.chmod(src_mode)
+    for root, dirs, files in os.walk(source, followlinks=False):
+        rel = pathlib.Path(root).relative_to(source)
+        target_root = destination / rel
+        for dname in dirs:
+            src_dir = pathlib.Path(root) / dname
+            dst_dir = target_root / dname
+            dmode = src_dir.stat().st_mode & 0o777
+            dst_dir.mkdir(exist_ok=True, mode=dmode)
+            dst_dir.chmod(dmode)
+        for fname in files:
+            src_file = pathlib.Path(root) / fname
+            link_or_copy_file(src_file, target_root / fname)
+
+
+def prune_backups(backups_dir, keep=MAX_BACKUPS):
+    backups_dir = pathlib.Path(backups_dir)
+    if not backups_dir.is_dir():
+        return
+    entries = sorted((p for p in backups_dir.iterdir() if p.is_dir() and p.name.startswith('deploy-')),
+                     key=lambda p: p.name)
+    for stale in entries[:-keep]:
+        shutil.rmtree(stale, ignore_errors=True)
 
 
 def private_tree(path):
@@ -348,16 +425,30 @@ WantedBy=timers.target
                        capture_output=True, timeout=30)
 
 
-def stage_from_repo(repo, stage):
+def _installed_versions_match(existing_project, section, key, expected):
+    if existing_project is None:
+        return False
+    vpath = pathlib.Path(existing_project) / 'versions.json'
+    if not vpath.is_file() or vpath.stat().st_uid != os.geteuid():
+        return False
+    try:
+        installed = json.loads(vpath.read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(installed, dict) and installed.get(section, {}).get(key) == expected
+
+
+def stage_from_repo(repo, stage, existing_project=None):
     repo = pathlib.Path(repo).resolve()
     versions = json.loads((repo / 'versions.json').read_text())
     mihomo_src = repo / 'artifacts/mihomo'
     dashboard_src = repo / 'artifacts/dashboard.tgz'
     if not mihomo_src.is_file() or not dashboard_src.is_file():
         raise ValueError('Missing fetched artifacts; run `python3 tools/fetch-artifacts.py` first')
-    if hashlib.sha256(mihomo_src.read_bytes()).hexdigest() != versions['mihomo']['binary_sha256']:
+    expected_mihomo = versions['mihomo']['binary_sha256']
+    if file_sha256(mihomo_src) != expected_mihomo:
         raise ValueError('Mihomo binary checksum mismatch')
-    if hashlib.sha256(dashboard_src.read_bytes()).hexdigest() != versions['dashboard']['sha256']:
+    if file_sha256(dashboard_src) != versions['dashboard']['sha256']:
         raise ValueError('Dashboard checksum mismatch')
     shutil.copy2(repo / 'versions.json', stage / 'versions.json')
     shutil.copy2(repo / 'gatewayctl', stage / 'gatewayctl')
@@ -367,12 +458,29 @@ def stage_from_repo(repo, stage):
         shutil.copy2(path, stage / 'gateway' / path.name)
     (stage / 'gateway/vpn_hook.py').chmod(0o755)
     (stage / 'bin').mkdir(mode=0o755)
-    shutil.copy2(mihomo_src, stage / 'bin/mihomo')
-    (stage / 'bin/mihomo').chmod(0o755)
+    installed_mihomo = pathlib.Path(existing_project) / 'bin/mihomo' if existing_project else None
+    if (installed_mihomo and installed_mihomo.is_file()
+            and _installed_versions_match(existing_project, 'mihomo', 'binary_sha256', expected_mihomo)
+            and installed_mihomo.stat().st_size == mihomo_src.stat().st_size):
+        link_or_copy_file(installed_mihomo, stage / 'bin/mihomo', mode=0o755)
+    else:
+        shutil.copy2(mihomo_src, stage / 'bin/mihomo')
+        (stage / 'bin/mihomo').chmod(0o755)
     licenses_src = repo / 'artifacts/licenses'
     if licenses_src.is_dir():
         shutil.copytree(licenses_src, stage / 'licenses')
     return versions, dashboard_src
+
+
+def _same_file(left, right):
+    if not (left.is_file() and right.is_file()):
+        return False
+    ls, rs = left.stat(), right.stat()
+    if os.path.samestat(ls, rs):
+        return True
+    if ls.st_size != rs.st_size:
+        return False
+    return left.read_bytes() == right.read_bytes()
 
 
 def _same_tree_files(left, right):
@@ -382,12 +490,12 @@ def _same_tree_files(left, right):
     if not left.exists():
         return True
     if left.is_file() or right.is_file():
-        return left.is_file() and right.is_file() and left.read_bytes() == right.read_bytes()
-    left_files = {p.relative_to(left).as_posix(): p.read_bytes()
-                  for p in left.rglob('*') if p.is_file()}
-    right_files = {p.relative_to(right).as_posix(): p.read_bytes()
-                   for p in right.rglob('*') if p.is_file()}
-    return left_files == right_files
+        return _same_file(left, right)
+    left_map = {p.relative_to(left).as_posix(): p for p in left.rglob('*') if p.is_file()}
+    right_map = {p.relative_to(right).as_posix(): p for p in right.rglob('*') if p.is_file()}
+    if left_map.keys() != right_map.keys():
+        return False
+    return all(_same_file(left_map[k], right_map[k]) for k in left_map)
 
 
 def _can_hot_reload(project, stage, config, bundle):
@@ -404,7 +512,7 @@ def _can_hot_reload(project, stage, config, bundle):
         if not _same_tree_files(stage / directory, project / directory):
             return False
     try:
-        current = yaml.safe_load((project / 'config/gateway.yaml').read_text())
+        current = _config.yaml_load((project / 'config/gateway.yaml').read_text())
         if not isinstance(current, dict):
             return False
         for key in ('network', 'vpn', 'clash', 'usage'):
@@ -445,12 +553,12 @@ def root_apply(repo, bundle, validate_only=False, project=None):
     repo = pathlib.Path(repo).resolve()
     with tempfile.TemporaryDirectory(prefix='.stage-', dir=project) as temporary:
         stage = pathlib.Path(temporary)
-        versions, dashboard_src = stage_from_repo(repo, stage)
+        versions, dashboard_src = stage_from_repo(repo, stage, existing_project=project)
         if bundle.get('version') and bundle['version'] != versions['version']:
             raise ValueError('Deployment version mismatch')
         config = bundle['runtime']
         write_private(stage / 'config/gateway.yaml',
-                      yaml.safe_dump(config, allow_unicode=True, sort_keys=False).encode())
+                      _config.yaml_dump(config).encode())
         policy_dir = bundle.get('policy_dir')
         if not isinstance(policy_dir, str) or not policy_dir:
             raise ValueError('Gateway policy directory is required')
@@ -476,7 +584,9 @@ def root_apply(repo, bundle, validate_only=False, project=None):
                              'mihomo/Country.mmdb', 'mihomo/ASN.mmdb'):
             existing_file = data / existing_rel
             if existing_file.is_file():
-                write_private(candidate_data / existing_rel, existing_file.read_bytes())
+                dst = candidate_data / existing_rel
+                dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                link_or_copy_file(existing_file, dst, mode=0o600)
 
         if bundle.get('restore'):
             with tarfile.open(fileobj=io.BytesIO(base64.b64decode(bundle['restore'])), mode='r:gz') as snap:
@@ -512,7 +622,7 @@ def root_apply(repo, bundle, validate_only=False, project=None):
                     'sha256': hashlib.sha256(body).hexdigest(),
                 }, indent=2).encode())
                 restored.append('subscription-status.json')
-            subscription_data = yaml.safe_load(cache.read_bytes())
+            subscription_data = _config.yaml_load(cache.read_bytes())
         else:
             subscription_data = None
 
@@ -540,7 +650,7 @@ def root_apply(repo, bundle, validate_only=False, project=None):
                 os.environ['HOME_GATEWAY_DATA'] = old_data_env
 
         write_private(stage / 'validation.yaml',
-                      yaml.safe_dump(generated, allow_unicode=True, sort_keys=False).encode())
+                      _config.yaml_dump(generated).encode())
         for required_geo in ('geosite.dat', 'Country.mmdb'):
             if (re_uses_geo(generated, required_geo)
                     and not (candidate_data / 'mihomo' / required_geo).is_file()):
@@ -548,7 +658,12 @@ def root_apply(repo, bundle, validate_only=False, project=None):
         _run_checked([str(stage / 'bin/mihomo'), '-t', '-d', str(candidate_data / 'mihomo'),
                       '-f', str(stage / 'validation.yaml')], project, timeout=60,
                      env=_config.mihomo_env(stage / 'config/policy'))
-        install_ui(dashboard_src, stage / 'ui')
+        existing_ui = data / 'mihomo/ui'
+        if (not validate_only and (existing_ui / 'index.html').is_file()
+                and _installed_versions_match(project, 'dashboard', 'sha256', versions['dashboard']['sha256'])):
+            link_or_copy_tree(existing_ui, stage / 'ui')
+        else:
+            install_ui(dashboard_src, stage / 'ui')
 
         if validate_only:
             result = {'state': 'validated', 'version': versions['version'],
@@ -562,18 +677,18 @@ def root_apply(repo, bundle, validate_only=False, project=None):
         managed_files = ('gatewayctl', 'versions.json')
         for directory in managed_dirs:
             if (project / directory).exists():
-                shutil.copytree(project / directory, backup / directory)
+                link_or_copy_tree(project / directory, backup / directory)
         for filename in managed_files:
             if (project / filename).exists():
-                shutil.copy2(project / filename, backup / filename)
+                link_or_copy_file(project / filename, backup / filename)
         ui = data / 'mihomo/ui'
         if ui.exists():
-            shutil.copytree(ui, backup / 'ui')
+            link_or_copy_tree(ui, backup / 'ui')
         for rel in restored:
             if (data / rel).exists():
                 target = backup / 'runtime-data' / rel
                 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                shutil.copy2(data / rel, target)
+                link_or_copy_file(data / rel, target, mode=0o600)
 
         PHASE = 'apply'
         reloaded_in_place = False
@@ -584,21 +699,21 @@ def root_apply(repo, bundle, validate_only=False, project=None):
                 policy_target = project / 'config/policy'
                 if policy_target.exists():
                     shutil.rmtree(policy_target)
-                shutil.copytree(stage / 'config/policy', policy_target)
+                link_or_copy_tree(stage / 'config/policy', policy_target)
                 write_private(project / 'config/gateway.yaml',
                               (stage / 'config/gateway.yaml').read_bytes())
                 private_tree(project / 'config')
                 for rel in restored:
                     write_private(data / rel, (candidate_data / rel).read_bytes())
                 live_policy = _config.validate_policy(
-                    yaml.safe_load((policy_target / 'policy.yaml').read_text()),
+                    _config.yaml_load((policy_target / 'policy.yaml').read_text()),
                     config['policy']['roles'], policy_target,
                 )
                 live_generated = _config.render_mihomo(config, subscription_data, policy=live_policy)
                 live_generated['mode'] = current_mode
                 runtime_yaml = data / 'mihomo/generated.yaml'
                 write_private(runtime_yaml,
-                              yaml.safe_dump(live_generated, allow_unicode=True, sort_keys=False).encode())
+                              _config.yaml_dump(live_generated).encode())
                 _sub.api(config, '/configs?force=true', 'PUT', {'path': str(runtime_yaml)})
                 _sub.restore_selections(config, previous_choices)
                 reloaded_in_place = True
@@ -607,7 +722,7 @@ def root_apply(repo, bundle, validate_only=False, project=None):
                 if (backup / 'config').exists():
                     if (project / 'config').exists():
                         shutil.rmtree(project / 'config')
-                    shutil.copytree(backup / 'config', project / 'config')
+                    link_or_copy_tree(backup / 'config', project / 'config')
                 for rel in restored:
                     saved = backup / 'runtime-data' / rel
                     if saved.exists():
@@ -619,17 +734,17 @@ def root_apply(repo, bundle, validate_only=False, project=None):
         try:
             if not reloaded_in_place:
                 for filename in managed_files:
-                    shutil.copy2(stage / filename, project / filename)
+                    link_or_copy_file(stage / filename, project / filename)
                 for directory in managed_dirs:
                     target = project / directory
                     if target.exists():
                         shutil.rmtree(target)
                     if (stage / directory).exists():
-                        shutil.copytree(stage / directory, target)
+                        link_or_copy_tree(stage / directory, target)
                 if ui.exists():
                     shutil.rmtree(ui)
                 ui.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                shutil.copytree(stage / 'ui', ui)
+                link_or_copy_tree(stage / 'ui', ui)
                 for rel in restored:
                     write_private(data / rel, (candidate_data / rel).read_bytes())
 
@@ -648,7 +763,7 @@ def root_apply(repo, bundle, validate_only=False, project=None):
                         vpn_ready = not config.get('vpn', {}).get('enabled', True) or live.get('vpn_connected')
                         if proxy_ready and vpn_ready:
                             break
-                    time.sleep(1)
+                    time.sleep(0.25)
                 else:
                     raise RuntimeError('Gateway did not become healthy after deployment')
 
@@ -663,29 +778,31 @@ def root_apply(repo, bundle, validate_only=False, project=None):
                 raise RuntimeError('Initial deployment failed; inspect data/deployment-error.log') from None
             for filename in managed_files:
                 if (backup / filename).exists():
-                    shutil.copy2(backup / filename, project / filename)
+                    link_or_copy_file(backup / filename, project / filename)
             for directory in managed_dirs:
                 target = project / directory
                 if target.exists():
                     shutil.rmtree(target)
                 if (backup / directory).exists():
-                    shutil.copytree(backup / directory, target)
+                    link_or_copy_tree(backup / directory, target)
             if ui.exists():
                 shutil.rmtree(ui)
             if (backup / 'ui').exists():
-                shutil.copytree(backup / 'ui', ui)
+                link_or_copy_tree(backup / 'ui', ui)
             for rel in restored:
                 saved = backup / 'runtime-data' / rel
                 if saved.exists():
                     write_private(data / rel, saved.read_bytes())
                 else:
                     (data / rel).unlink(missing_ok=True)
-            prev_cfg = yaml.safe_load((project / 'config/gateway.yaml').read_text())
+            prev_cfg = _config.yaml_load((project / 'config/gateway.yaml').read_text())
             install_systemd_units(project, prev_cfg)
             subprocess.run(['systemctl', 'reset-failed', 'home-gateway-base', 'home-gateway'],
                            capture_output=True, timeout=20)
             _run_checked(['systemctl', 'restart', 'home-gateway-base', 'home-gateway'], project)
             raise RuntimeError('Deployment failed; the previous release was restored') from None
+
+        prune_backups(data / 'backups')
 
         receipt = {'state': 'success', 'version': versions['version'],
                    'mode': 'hot-reload' if reloaded_in_place else 'restart',

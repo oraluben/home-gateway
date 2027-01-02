@@ -272,6 +272,81 @@ class PersistenceTests(unittest.TestCase):
             self.assertTrue(any(m == 'PUT' and p == '/configs?force=true' for m, p, _ in api_calls))
             self.assertIn('turns.goog', (project / 'config/policy/rules/ai.list').read_text())
 
+    def test_hardlink_reuse_skips_ui_reextraction_preserves_backup_immutability_and_prunes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            fake_repo = base / 'repo'
+            (fake_repo / 'gateway').mkdir(parents=True)
+            for path in (ROOT / 'gateway').glob('*.py'):
+                (fake_repo / 'gateway' / path.name).write_bytes(path.read_bytes())
+            (fake_repo / 'gatewayctl').write_bytes((ROOT / 'gatewayctl').read_bytes())
+            versions = {'version': '1.0.0',
+                        'mihomo': {'binary_sha256': hashlib.sha256(b'mihomo-bin').hexdigest()},
+                        'dashboard': {'sha256': hashlib.sha256(b'ui-tgz').hexdigest()}}
+            (fake_repo / 'versions.json').write_text(json.dumps(versions))
+            (fake_repo / 'artifacts').mkdir()
+            (fake_repo / 'artifacts/mihomo').write_bytes(b'mihomo-bin')
+            (fake_repo / 'artifacts/dashboard.tgz').write_bytes(b'ui-tgz')
+
+            project = base / 'opt-home-gateway'
+            project.mkdir(parents=True)
+            deploy.stage_from_repo(fake_repo, project)
+            (project / 'data/mihomo/ui').mkdir(parents=True)
+            (project / 'data/mihomo/ui/index.html').write_text('<html>cached-ui</html>')
+            for idx in range(6):
+                (project / f'data/backups/deploy-20260101-00000{idx}').mkdir(parents=True)
+
+            runtime_cfg = {
+                'network': {'interface': 'lan0'},
+                'clash': {'enabled': True},
+                'vpn': {'enabled': True, 'interface': 'vpn0', 'server': 'vpn.invalid',
+                        'username': 'user', 'password_file': 'secrets/vpn-password'},
+                'subscription': {'enabled': False},
+                'mihomo': {'external-controller': '0.0.0.0:9090', 'secret': 'panel-secret'},
+                'policy': {'roles': {'internal-egress': 'DIRECT',
+                                     'ai-egress': 'DIRECT',
+                                     'general-egress': 'DIRECT'}},
+            }
+            deploy.write_vpn_secrets(project, {'vpn_password': 'secret-password'})
+            deploy.write_private(project / 'config/gateway.yaml', b'old-gateway-config\n')
+            deploy.write_private(project / 'data/mihomo/generated.yaml', b'mode: rule\n')
+            orig_mihomo_ino = (project / 'bin/mihomo').stat().st_ino
+            orig_ui_ino = (project / 'data/mihomo/ui/index.html').stat().st_ino
+
+            bundle = {
+                'version': '1.0.0',
+                'vpn_password': 'secret-password',
+                'policy_dir': deploy.policy_archive(str(ROOT / 'tests/fixtures/policy')),
+                'runtime': runtime_cfg,
+            }
+
+            def fake_subproc(cmd, **kwargs):
+                if cmd[:3] == ['systemctl', 'is-active', '--quiet']:
+                    return type('R', (), {'returncode': 0, 'stdout': b'', 'stderr': b''})()
+                raise AssertionError(f'unexpected subprocess: {cmd}')
+
+            with patch.object(deploy, '_run_checked', return_value=b''), \
+                 patch.object(deploy, 'install_ui') as install_ui, \
+                 patch.object(deploy._sub, 'api', return_value={'mode': 'rule', 'proxies': {}}), \
+                 patch('sys.stdout', io.StringIO()):
+                with patch.object(deploy.subprocess, 'run', side_effect=fake_subproc):
+                    # Update gateway.yaml beforehand so _can_hot_reload passes cleanly
+                    deploy.write_private(project / 'config/gateway.yaml', yaml.safe_dump(runtime_cfg).encode())
+                    receipt = deploy.root_apply(fake_repo, bundle, project=project)
+
+            # UI archive was NOT re-extracted because versions.json dashboard sha256 matched
+            install_ui.assert_not_called()
+            backup_dir = pathlib.Path(receipt['backup'])
+            # Binary and UI in backup share hardlink inodes (zero-copy)
+            self.assertEqual((backup_dir / 'bin/mihomo').stat().st_ino, orig_mihomo_ino)
+            self.assertEqual((backup_dir / 'ui/index.html').stat().st_ino, orig_ui_ino)
+            # write_private copy-on-write guarantees mutating config/gateway.yaml never mutates backup
+            deploy.write_private(project / 'config/gateway.yaml', b'mutated-later\n')
+            self.assertNotEqual((backup_dir / 'config/gateway.yaml').read_bytes(), b'mutated-later\n')
+            # Old backups pruned to MAX_BACKUPS (5)
+            remaining = [p.name for p in (project / 'data/backups').iterdir() if p.is_dir()]
+            self.assertEqual(len(remaining), deploy.MAX_BACKUPS)
+
 
 if __name__ == '__main__':
     unittest.main()

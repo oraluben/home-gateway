@@ -19,11 +19,21 @@ NODE_SECTIONS = ('proxies', 'proxy-groups', 'proxy-providers')
 POLICY_SECTIONS = ('proxies', 'proxy-groups', 'proxy-providers', 'rules', 'rule-providers')
 POLICY_FIELDS = {'rules', 'rule-providers'}
 BUILTIN_TARGETS = {'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE'}
+_YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, 'CSafeDumper', yaml.SafeDumper)
+
+
+def yaml_load(stream):
+    return yaml.load(stream, Loader=_YAML_LOADER)
+
+
+def yaml_dump(value):
+    return yaml.dump(value, Dumper=_YAML_DUMPER, allow_unicode=True, sort_keys=False)
 
 
 def load_config(path=None):
     target = pathlib.Path(path) if path is not None else CONFIG
-    value = yaml.safe_load(target.read_text())
+    value = yaml_load(target.read_text())
     if not isinstance(value, dict):
         raise ValueError('Gateway configuration must be a mapping')
     return value
@@ -167,7 +177,7 @@ def validate_policy(value, roles, base=None):
 def load_policy(config):
     path = policy_file()
     try:
-        body = yaml.safe_load(path.read_text())
+        body = yaml_load(path.read_text())
     except OSError:
         raise ValueError('Gateway policy file is missing') from None
     except yaml.YAMLError:
@@ -240,7 +250,7 @@ def render_mihomo(config, subscription=None, policy=None):
     mihomo = {}
     if config.get('subscription', {}).get('enabled', False):
         if subscription is None:
-            subscription = yaml.safe_load((DATA / 'subscription/current.yaml').read_text())
+            subscription = yaml_load((DATA / 'subscription/current.yaml').read_text())
         if not isinstance(subscription, dict):
             raise ValueError('The subscription is not a Clash configuration')
         groups = subscription.get('proxy-groups')

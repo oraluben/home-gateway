@@ -546,7 +546,7 @@ def run_daemon():
         runtime = _config.DATA / 'mihomo'
         runtime.mkdir(exist_ok=True, mode=0o700)
         runtime_config = runtime / 'generated.yaml'
-        runtime_config.write_text(yaml.safe_dump(mihomo, allow_unicode=True, sort_keys=False))
+        runtime_config.write_text(_config.yaml_dump(mihomo))
         os.chmod(runtime_config, 0o600)
         mihomo_bin = str(_config.PROJECT / 'bin/mihomo')
         if not pathlib.Path(mihomo_bin).is_file():

@@ -143,11 +143,11 @@ def refresh(config, bootstrap_proxy=None):
     PHASE = 'download'
     body = download(config['subscription'], bootstrap_proxy=bootstrap_proxy)
     PHASE = 'validate'
-    subscription = yaml.safe_load(body)
+    subscription = _config.yaml_load(body)
     generated = _config.render_mihomo(config, subscription)
     generated['mode'] = mode
     candidate = _config.DATA / 'mihomo/validate-subscription.yaml'
-    write(candidate, yaml.safe_dump(generated, allow_unicode=True, sort_keys=False).encode())
+    write(candidate, _config.yaml_dump(generated).encode())
     bundled = _config.PROJECT / 'bin/mihomo'
     mihomo = str(bundled) if bundled.is_file() else (shutil.which('mihomo') or '/usr/local/bin/mihomo')
     try:
@@ -163,7 +163,7 @@ def refresh(config, bootstrap_proxy=None):
         PHASE = 'apply'
         try:
             write(cache, body)
-            write(runtime, yaml.safe_dump(generated, allow_unicode=True, sort_keys=False).encode())
+            write(runtime, _config.yaml_dump(generated).encode())
             api(config, '/configs?force=true', 'PUT', {'path': str(runtime)})
             selected = restore_selections(config, previous)
             if original_cache:
