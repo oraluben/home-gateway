@@ -3,6 +3,7 @@ import ipaddress
 import json
 import pathlib
 import re
+import shutil
 import struct
 import subprocess
 
@@ -25,7 +26,31 @@ TABLE = '17001'
 RULE_PRIORITY = '17001'
 TAILSCALE_INTERFACE = 'tailscale0'
 TAILSCALE_CLIENTS = '100.64.0.0/10'
+TAILSCALE_UDP_PORT = 41641
+TAILSCALE_DEFAULTS = pathlib.Path('/etc/default/tailscaled')
 RESOLVED_DROPIN = pathlib.Path('/etc/systemd/resolved.conf.d/90-home-gateway.conf')
+
+
+def tailscale_udp_port(defaults_file=TAILSCALE_DEFAULTS):
+    """Return tailscaled's configured WireGuard UDP port, defaulting to 41641."""
+    path = pathlib.Path(defaults_file)
+    if path.is_file():
+        for raw in path.read_text(errors='ignore').splitlines():
+            line = raw.strip()
+            if line.startswith('PORT='):
+                value = line.split('=', 1)[1].strip().strip('"').strip("'")
+                if value.isdigit() and 1 <= int(value) <= 65535:
+                    return int(value)
+    return TAILSCALE_UDP_PORT
+
+
+def configure_udp_gro(config):
+    """Enable Linux UDP GRO forwarding on the uplink NIC when Tailscale exit node is enabled."""
+    if not tailscale_exit_enabled(config) or not shutil.which('ethtool'):
+        return False
+    lan = interface_name(config['network']['interface'])
+    return run(['ethtool', '-K', lan, 'rx-udp-gro-forwarding', 'on', 'rx-gro-list', 'off'],
+               check=False).returncode == 0
 
 
 def synthesize_ipv4_only_nodata(packet):
@@ -162,8 +187,16 @@ def apply_base(config, policy):
     iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} meta l4proto {{ tcp, udp }} th dport {DNS_FILTER_PORT} accept
     meta l4proto {{ tcp, udp }} th dport {DNS_FILTER_PORT} counter reject
 '''
-    remote_guard = remote_nat = ipv6_guard = ''
+    remote_guard = remote_nat = ipv6_guard = remote_mss = ts_ipv6_in = ts_ipv6_out = ''
     if tailscale_exit_enabled(config):
+        ts_port = tailscale_udp_port()
+        ts_ipv6_in = f'    meta nfproto ipv6 udp dport {ts_port} counter drop\n'
+        ts_ipv6_out = (f'    meta nfproto ipv6 udp sport {ts_port} '
+                       f'counter reject with icmpv6 type admin-prohibited\n')
+        remote_mss = (
+            f'    oifname "{TAILSCALE_INTERFACE}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n'
+            f'    iifname "{TAILSCALE_INTERFACE}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n'
+        )
         remote_guard = (f'    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} '
                         f'ip daddr @corporate oifname != "{vpn}" counter reject with icmp type admin-prohibited\n')
         remote_nat = (f'    iifname "{TAILSCALE_INTERFACE}" ip saddr {TAILSCALE_CLIENTS} '
@@ -180,17 +213,17 @@ def apply_base(config, policy):
     iifname "{vpn}" ct state {{ established, related }} accept
     iifname "{vpn}" ip protocol icmp icmp type {{ destination-unreachable, time-exceeded, parameter-problem }} accept
     iifname "{vpn}" counter reject
-{dns_guard}{port_rules}  }}
+{ts_ipv6_in}{dns_guard}{port_rules}  }}
   chain forward_guard {{
     type filter hook forward priority -5; policy accept;
     oifname "{vpn}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
     iifname "{vpn}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
-    ip saddr @clients ip daddr @corporate oifname != "{vpn}" counter reject with icmp type admin-prohibited
+{remote_mss}    ip saddr @clients ip daddr @corporate oifname != "{vpn}" counter reject with icmp type admin-prohibited
 {remote_guard}{ipv6_guard}\
   }}
   chain output_guard {{
     type filter hook output priority -5; policy accept;
-    ip daddr @corporate oifname != {{ "{vpn}", "lo" }} counter reject with icmp type admin-prohibited
+{ts_ipv6_out}    ip daddr @corporate oifname != {{ "{vpn}", "lo" }} counter reject with icmp type admin-prohibited
   }}
   chain source_nat {{
     type nat hook postrouting priority srcnat; policy accept;

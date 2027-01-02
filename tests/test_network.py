@@ -133,12 +133,32 @@ class FirewallAndResolvedTests(unittest.TestCase):
         self.assertNotIn('10.0.0.0/8', body)
 
     def test_remote_corporate_protection_survives_vpn_down_and_is_scoped_to_tailscale(self):
-        body = self.rules(network.apply_base, True)
+        with patch.object(network, 'tailscale_udp_port', return_value=41641):
+            body = self.rules(network.apply_base, True)
         self.assertIn('iifname "tailscale0" ip saddr 100.64.0.0/10 ip daddr @corporate oifname != "vpn0" counter reject', body)
         self.assertIn('iifname "tailscale0" ip saddr 100.64.0.0/10 oifname { "lan0", "vpn0" } counter masquerade', body)
         self.assertIn('iifname "tailscale0" meta nfproto ipv6 meta l4proto tcp counter reject with tcp reset', body)
         self.assertIn('iifname "tailscale0" meta nfproto ipv6 counter reject with icmpv6 type admin-prohibited', body)
+        self.assertIn('oifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set rt mtu', body)
+        self.assertIn('iifname "tailscale0" tcp flags syn / syn,rst tcp option maxseg size set rt mtu', body)
+        self.assertIn('meta nfproto ipv6 udp dport 41641 counter drop', body)
+        self.assertIn('meta nfproto ipv6 udp sport 41641 counter reject with icmpv6 type admin-prohibited', body)
         self.assertIn('meta l4proto { tcp, udp } th dport 1053 counter reject', body)
+
+    def test_tailscale_udp_port_and_udp_gro_tuning_follow_exit_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            defaults = pathlib.Path(directory) / 'tailscaled'
+            defaults.write_text('# comment\nPORT="41999"\n')
+            self.assertEqual(network.tailscale_udp_port(defaults), 41999)
+            defaults.write_text('PORT="invalid"\n')
+            self.assertEqual(network.tailscale_udp_port(defaults), 41641)
+        calls = []
+        with patch.object(network.shutil, 'which', return_value='/usr/sbin/ethtool'), \
+             patch.object(network, 'run', side_effect=lambda args, **_: calls.append(args) or types.SimpleNamespace(returncode=0)):
+            self.assertFalse(network.configure_udp_gro(self.config(False)))
+            self.assertEqual(calls, [])
+            self.assertTrue(network.configure_udp_gro(self.config(True)))
+            self.assertEqual(calls, [['ethtool', '-K', 'lan0', 'rx-udp-gro-forwarding', 'on', 'rx-gro-list', 'off']])
 
     def test_remote_proxy_capture_excludes_local_and_corporate_destinations_before_tproxy(self):
         body = self.rules(network.proxy_on, True)

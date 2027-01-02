@@ -16,14 +16,14 @@ import yaml
 try:
     from . import config as _config
     from .network import (DNS_BYPASS_MARK, DNS_FILTER_PORT, apply_base, configure_resolved,
-                          corporate_dns, desired_routes, ensure_proxy_routing, proxy_off, proxy_on,
-                          read_policy, resolve_lan_address, run, save_json,
+                          configure_udp_gro, corporate_dns, desired_routes, ensure_proxy_routing,
+                          proxy_off, proxy_on, read_policy, resolve_lan_address, run, save_json,
                           synthesize_ipv4_only_nodata)
 except ImportError:
     import config as _config
     from network import (DNS_BYPASS_MARK, DNS_FILTER_PORT, apply_base, configure_resolved,
-                         corporate_dns, desired_routes, ensure_proxy_routing, proxy_off, proxy_on,
-                         read_policy, resolve_lan_address, run, save_json,
+                         configure_udp_gro, corporate_dns, desired_routes, ensure_proxy_routing,
+                         proxy_off, proxy_on, read_policy, resolve_lan_address, run, save_json,
                          synthesize_ipv4_only_nodata)
 
 
@@ -497,6 +497,7 @@ def apply_base_entry():
     config = _config.load_config()
     proxy_off()
     apply_base(config, read_policy())
+    configure_udp_gro(config)
     configure_resolved(config)
 
 
@@ -533,6 +534,7 @@ def run_daemon():
     save_json(_config.DATA / 'vpn-policy.json', policy)
     proxy_off()
     apply_base(config, policy)
+    configure_udp_gro(config)
 
     dns_sync = DnsSynchronizer(config['vpn']['interface'])
     dns_filter = None
@@ -598,6 +600,7 @@ def run_daemon():
             network_state = json.dumps([capture, policy], sort_keys=True)
             if network_state != last_network_state:
                 apply_base(config, policy)
+                configure_udp_gro(config)
                 if capture:
                     proxy_on(config, policy)
                 else:
